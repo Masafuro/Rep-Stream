@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type {
+  AuthorMetrics,
   IngestStatBucket,
+  LangCode,
   RelayCursor,
   StoredEdge,
   StoredEvent,
@@ -10,6 +12,7 @@ import type {
   StoredProfile,
 } from '../../src/core/types';
 import type {
+  AuthorSortKey,
   EventRepository,
   PruneResult,
   StatDelta,
@@ -132,6 +135,46 @@ function parseRelayList(raw: string): string[] {
     // fallback for unexpected text
   }
   return [];
+}
+
+interface StoredEventRow {
+  id: string;
+  pubkey: string;
+  created_at: number;
+  content: string;
+  clean_len: number;
+  lang: string;
+  is_isolated: number;
+  has_reply: number;
+  has_quote: number;
+  relays: string;
+  is_backfill: number;
+  ingested_at: number;
+}
+
+function rowToStoredEvent(row: StoredEventRow): StoredEvent {
+  return {
+    id: row.id,
+    pubkey: row.pubkey,
+    created_at: row.created_at,
+    content: row.content,
+    clean_len: row.clean_len,
+    lang: row.lang as LangCode,
+    is_isolated: row.is_isolated === 1 ? 1 : 0,
+    has_reply: row.has_reply === 1 ? 1 : 0,
+    has_quote: row.has_quote === 1 ? 1 : 0,
+    relays: parseRelayList(row.relays),
+    is_backfill: row.is_backfill === 1 ? 1 : 0,
+    ingested_at: row.ingested_at,
+  };
+}
+
+function chunkArray<T>(items: T[], size = 400): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
 }
 
 export class SqliteEventRepository implements EventRepository {
@@ -440,6 +483,215 @@ export class SqliteEventRepository implements EventRepository {
       map.set(row.id, row.pubkey);
     }
     return map;
+  }
+
+  getAllEvents(): StoredEvent[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, pubkey, created_at, content, clean_len, lang, is_isolated, has_reply, has_quote, relays, is_backfill, ingested_at FROM events',
+      )
+      .all() as StoredEventRow[];
+    return rows.map(rowToStoredEvent);
+  }
+
+  getAllEdges(): StoredEdge[] {
+    return this.db
+      .prepare(
+        'SELECT key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges',
+      )
+      .all() as StoredEdge[];
+  }
+
+  getAllHashtags(): StoredHashtag[] {
+    return this.db
+      .prepare('SELECT key, event_id, tag, created_at FROM event_hashtags')
+      .all() as StoredHashtag[];
+  }
+
+  getAllProfiles(): StoredProfile[] {
+    const rows = this.db
+      .prepare('SELECT pubkey, name, display_name, picture, nip05, updated_at FROM profiles')
+      .all() as Array<{
+      pubkey: string;
+      name: string | null;
+      display_name: string | null;
+      picture: string | null;
+      nip05: string | null;
+      updated_at: number;
+    }>;
+    return rows.map((r) => ({
+      pubkey: r.pubkey,
+      ...(r.name ? { name: r.name } : {}),
+      ...(r.display_name ? { display_name: r.display_name } : {}),
+      ...(r.picture ? { picture: r.picture } : {}),
+      ...(r.nip05 ? { nip05: r.nip05 } : {}),
+      updated_at: r.updated_at,
+    }));
+  }
+
+  getEventsByIds(ids: string[]): StoredEvent[] {
+    const unique = Array.from(new Set(ids));
+    if (unique.length === 0) return [];
+    const results: StoredEvent[] = [];
+    for (const chunk of chunkArray(unique, 400)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id, pubkey, created_at, content, clean_len, lang, is_isolated, has_reply, has_quote, relays, is_backfill, ingested_at FROM events WHERE id IN (${placeholders})`,
+        )
+        .all(...chunk) as StoredEventRow[];
+      for (const r of rows) results.push(rowToStoredEvent(r));
+    }
+    return results;
+  }
+
+  getEdgesTouchingEventIds(ids: string[]): StoredEdge[] {
+    const unique = Array.from(new Set(ids));
+    if (unique.length === 0) return [];
+    const edgeMap = new Map<string, StoredEdge>();
+    for (const chunk of chunkArray(unique, 300)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges WHERE src_event_id IN (${placeholders}) OR dst_event_id IN (${placeholders})`,
+        )
+        .all(...chunk, ...chunk) as StoredEdge[];
+      for (const e of rows) edgeMap.set(e.key, e);
+    }
+    return Array.from(edgeMap.values());
+  }
+
+  getProfilesByPubkeys(pubkeys: string[]): StoredProfile[] {
+    const unique = Array.from(new Set(pubkeys));
+    if (unique.length === 0) return [];
+    const results: StoredProfile[] = [];
+    for (const chunk of chunkArray(unique, 400)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT pubkey, name, display_name, picture, nip05, updated_at FROM profiles WHERE pubkey IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{
+        pubkey: string;
+        name: string | null;
+        display_name: string | null;
+        picture: string | null;
+        nip05: string | null;
+        updated_at: number;
+      }>;
+      for (const r of rows) {
+        results.push({
+          pubkey: r.pubkey,
+          ...(r.name ? { name: r.name } : {}),
+          ...(r.display_name ? { display_name: r.display_name } : {}),
+          ...(r.picture ? { picture: r.picture } : {}),
+          ...(r.nip05 ? { nip05: r.nip05 } : {}),
+          updated_at: r.updated_at,
+        });
+      }
+    }
+    return results;
+  }
+
+  getStaleOrMissingProfilePubkeys(pubkeys: string[], nowSec: number, ttlSec: number): string[] {
+    const unique = Array.from(new Set(pubkeys));
+    if (unique.length === 0) return [];
+    const freshSet = new Set<string>();
+    const cutoff = nowSec - ttlSec;
+    for (const chunk of chunkArray(unique, 400)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT pubkey FROM profiles WHERE pubkey IN (${placeholders}) AND updated_at >= ?`,
+        )
+        .all(...chunk, cutoff) as Array<{ pubkey: string }>;
+      for (const r of rows) freshSet.add(r.pubkey);
+    }
+    return unique.filter((pk) => !freshSet.has(pk));
+  }
+
+  filterUncachedMissingIds(eventIds: string[], nowSec: number, ttlSec: number): string[] {
+    const unique = Array.from(new Set(eventIds));
+    if (unique.length === 0) return [];
+    const skipSet = new Set<string>();
+    const cutoff = nowSec - ttlSec;
+    for (const chunk of chunkArray(unique, 400)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const existingEvents = this.db
+        .prepare(`SELECT id FROM events WHERE id IN (${placeholders})`)
+        .all(...chunk) as Array<{ id: string }>;
+      for (const r of existingEvents) skipSet.add(r.id);
+
+      const cachedMissing = this.db
+        .prepare(
+          `SELECT event_id FROM missing_cache WHERE event_id IN (${placeholders}) AND checked_at >= ?`,
+        )
+        .all(...chunk, cutoff) as Array<{ event_id: string }>;
+      for (const r of cachedMissing) skipSet.add(r.event_id);
+    }
+    return unique.filter((id) => !skipSet.has(id));
+  }
+
+  markMissingChecked(eventIds: string[], nowSec: number): void {
+    const unique = Array.from(new Set(eventIds));
+    if (unique.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO missing_cache (event_id, checked_at)
+      VALUES (?, ?)
+      ON CONFLICT(event_id) DO UPDATE SET checked_at = excluded.checked_at
+    `);
+    const tx = this.db.transaction((ids: string[]) => {
+      for (const id of ids) stmt.run(id, nowSec);
+    });
+    tx(unique);
+  }
+
+  replaceAuthorMetrics(metrics: AuthorMetrics[]): void {
+    const stmtClear = this.db.prepare('DELETE FROM author_metrics');
+    const stmtInsert = this.db.prepare(`
+      INSERT INTO author_metrics (
+        pubkey, pr_norm, n_eff, rep_score, clustering, med_reply_delay,
+        in_deg, out_deg, post_count, window_days, computed_at
+      ) VALUES (
+        @pubkey, @pr_norm, @n_eff, @rep_score, @clustering, @med_reply_delay,
+        @in_deg, @out_deg, @post_count, @window_days, @computed_at
+      )
+    `);
+    const tx = this.db.transaction((list: AuthorMetrics[]) => {
+      stmtClear.run();
+      for (const m of list) {
+        stmtInsert.run(m);
+      }
+    });
+    tx(metrics);
+  }
+
+  getTopAuthors(sort: AuthorSortKey, limit: number): AuthorMetrics[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    let orderClause = 'rep_score DESC';
+    switch (sort) {
+      case 'pr':
+        orderClause = 'pr_norm DESC';
+        break;
+      case 'neff':
+        orderClause = 'n_eff DESC';
+        break;
+      case 'posts':
+        orderClause = 'post_count DESC';
+        break;
+      case 'delay':
+        orderClause = 'CASE WHEN med_reply_delay IS NULL THEN 1 ELSE 0 END ASC, med_reply_delay ASC';
+        break;
+      case 'rep':
+      default:
+        orderClause = 'rep_score DESC';
+        break;
+    }
+    return this.db
+      .prepare(
+        `SELECT pubkey, pr_norm, n_eff, rep_score, clustering, med_reply_delay, in_deg, out_deg, post_count, window_days, computed_at FROM author_metrics ORDER BY ${orderClause} LIMIT ?`,
+      )
+      .all(safeLimit) as AuthorMetrics[];
   }
 
   upsertProfiles(profiles: StoredProfile[]): number {

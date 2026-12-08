@@ -84,6 +84,10 @@ export class ServerIngestor {
     this.isolatedRingSize = options.isolatedRingSize;
   }
 
+  getClients(): RelayClient[] {
+    return Array.from(this.clients.values());
+  }
+
   getStatus(): ServerIngestorStatus {
     return {
       running: this.running,

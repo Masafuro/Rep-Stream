@@ -1,4 +1,5 @@
 import type {
+  AuthorMetrics,
   IngestStatBucket,
   RelayCursor,
   StoredEdge,
@@ -6,6 +7,8 @@ import type {
   StoredHashtag,
   StoredProfile,
 } from '../../src/core/types';
+
+export type AuthorSortKey = 'rep' | 'pr' | 'neff' | 'posts' | 'delay';
 
 export interface StatDelta {
   bucket_ts: number;
@@ -74,7 +77,21 @@ export interface EventRepository {
   getEventAuthor(eventId: string): string | null;
   loadRecentEventAuthors(limit?: number): Map<string, string>;
 
+  getAllEvents(): StoredEvent[];
+  getAllEdges(): StoredEdge[];
+  getAllHashtags(): StoredHashtag[];
+  getAllProfiles(): StoredProfile[];
+  getEventsByIds(ids: string[]): StoredEvent[];
+  getEdgesTouchingEventIds(ids: string[]): StoredEdge[];
+  getProfilesByPubkeys(pubkeys: string[]): StoredProfile[];
+  getStaleOrMissingProfilePubkeys(pubkeys: string[], nowSec: number, ttlSec: number): string[];
+
+  filterUncachedMissingIds(eventIds: string[], nowSec: number, ttlSec: number): string[];
+  markMissingChecked(eventIds: string[], nowSec: number): void;
+
   upsertProfiles(profiles: StoredProfile[]): number;
+  replaceAuthorMetrics(metrics: AuthorMetrics[]): void;
+  getTopAuthors(sort: AuthorSortKey, limit: number): AuthorMetrics[];
 
   getStorageSummary(nowSec: number): StorageSummary;
   getRecentStatBuckets(sinceTs: number): IngestStatBucket[];

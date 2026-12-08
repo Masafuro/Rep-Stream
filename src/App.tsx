@@ -1,4 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  fetchServerFrontDetail,
+  fetchServerFronts,
+  probeServerStatus,
+  triggerServerBackfill,
+  type ServerStatusResponse,
+} from './api/serverClient';
 import { DEFAULT_RELAYS, type RelayRegion } from './config/relays';
 import {
   DEFAULT_MATH_PARAMS,
@@ -18,8 +25,11 @@ import { downloadSnapshotFile, importSnapshotJson } from './storage/snapshot';
 import { MathWorkerClient } from './worker/mathClient';
 
 type Screen = 'home' | 'results' | 'thread' | 'settings';
+type DataMode = 'detecting' | 'server' | 'local';
 
 export const App: React.FC = () => {
+  const [dataMode, setDataMode] = useState<DataMode>('detecting');
+  const [serverStatus, setServerStatus] = useState<ServerStatusResponse | null>(null);
   const [screen, setScreen] = useState<Screen>('home');
   const [returnScreen, setReturnScreen] = useState<Screen>('home');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -63,6 +73,8 @@ export const App: React.FC = () => {
   const workerRef = useRef<MathWorkerClient | null>(null);
   const recomputeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestReqIdRef = useRef(0);
+  const selectedFrontRef = useRef<FrontSummary | null>(null);
+  selectedFrontRef.current = selectedFront;
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -76,11 +88,43 @@ export const App: React.FC = () => {
     }, 3200);
   }, []);
 
+  const mergeProfiles = useCallback((incoming: Record<string, StoredProfile>) => {
+    const entries = Object.values(incoming);
+    if (entries.length === 0) return;
+    setProfiles((prev) => {
+      const next = new Map(prev);
+      for (const p of entries) next.set(p.pubkey, p);
+      return next;
+    });
+  }, []);
+
   const refreshProfilesFromDb = useCallback(async () => {
     const all = await db.profiles.toArray();
     const map = new Map<string, StoredProfile>();
     for (const p of all) map.set(p.pubkey, p);
     setProfiles(map);
+  }, []);
+
+  const applyServerStatus = useCallback((status: ServerStatusResponse) => {
+    setServerStatus(status);
+    setStats((prev) => ({
+      ...prev,
+      totalEvents: status.storage.totalEvents,
+      totalEdges: status.storage.totalEdges,
+      totalAuthors: status.storage.totalAuthors,
+      earliestTs: status.storage.earliestTs,
+      latestTs: status.storage.latestTs,
+    }));
+    setIngestorState({
+      running: status.ingest.running,
+      backfilling: status.ingest.bootstrapping,
+      statusMessage: status.ingest.running ? 'サーバー常駐収集中' : '待機中',
+      relays: status.relays.map((r) => ({
+        ...r,
+        initialPages: 0,
+        digPages: 0,
+      })),
+    });
   }, []);
 
   // Internal silent Model E scoring (auto-adjust sub_threshold for JP prose density)
@@ -92,7 +136,36 @@ export const App: React.FC = () => {
     [regionFilter],
   );
 
-  const runCompute = useCallback(
+  const runServerFetch = useCallback(async () => {
+    const myToken = ++latestReqIdRef.current;
+    try {
+      const res = await fetchServerFronts({
+        window: windowFilter,
+        region: regionFilter,
+        query,
+        model: 'E',
+        limit: 50,
+      });
+      if (myToken !== latestReqIdRef.current) return;
+
+      setFronts(res.fronts);
+      mergeProfiles(res.profiles);
+      setStats({
+        totalEvents: res.stats.totalEvents,
+        totalEdges: res.stats.totalEdges,
+        totalAuthors: res.stats.totalAuthors,
+        earliestTs: res.stats.earliestTs,
+        latestTs: res.stats.latestTs,
+        computeMs: res.stats.computeMs,
+      });
+    } catch (err) {
+      if (myToken === latestReqIdRef.current) {
+        showToast(err instanceof Error ? err.message : 'サーバーからの取得に失敗しました');
+      }
+    }
+  }, [windowFilter, regionFilter, query, mergeProfiles, showToast]);
+
+  const runLocalCompute = useCallback(
     async (reloadFromDb: boolean) => {
       const worker = workerRef.current;
       if (!worker) return;
@@ -111,7 +184,6 @@ export const App: React.FC = () => {
       if (myToken !== latestReqIdRef.current) return;
 
       setFronts(res.fronts);
-      // Only update selectedFront when new eventIds actually arrive (avoids needless re-renders)
       setSelectedFront((prev) => {
         if (!prev) return null;
         const prevSet = new Set(prev.eventIds);
@@ -154,23 +226,54 @@ export const App: React.FC = () => {
     [query, windowFilter, regionFilter, effectiveParams, refreshProfilesFromDb],
   );
 
-  const runComputeRef = useRef(runCompute);
-  runComputeRef.current = runCompute;
+  const runLocalComputeRef = useRef(runLocalCompute);
+  runLocalComputeRef.current = runLocalCompute;
   const screenRef = useRef(screen);
   screenRef.current = screen;
 
+  // Detect whether backend API is available (server mode) or fall back to browser-only PWA mode
   useEffect(() => {
+    let cancelled = false;
+    void probeServerStatus().then((status) => {
+      if (cancelled) return;
+      if (status) {
+        applyServerStatus(status);
+        setDataMode('server');
+      } else {
+        setDataMode('local');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyServerStatus]);
+
+  // Periodic quiet status refresh in server mode
+  useEffect(() => {
+    if (dataMode !== 'server') return;
+    const timer = setInterval(() => {
+      if (screenRef.current === 'thread') return;
+      void probeServerStatus().then((status) => {
+        if (status) applyServerStatus(status);
+      });
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [dataMode, applyServerStatus]);
+
+  // Browser-only ingestor + Web Worker lifecycle (active only when no backend API exists)
+  useEffect(() => {
+    if (dataMode !== 'local') return;
+
     const worker = new MathWorkerClient();
     workerRef.current = worker;
 
     const scheduleDbRecompute = () => {
-      // Pause periodic full recompute while user is reading a thread
       if (screenRef.current === 'thread') return;
       if (recomputeTimerRef.current !== null) return;
       recomputeTimerRef.current = setTimeout(() => {
         recomputeTimerRef.current = null;
         if (screenRef.current !== 'thread') {
-          void runComputeRef.current(true);
+          void runLocalComputeRef.current(true);
         }
       }, 2000);
     };
@@ -182,24 +285,32 @@ export const App: React.FC = () => {
     ingestorRef.current = ingestor;
 
     void refreshProfilesFromDb();
-    void runComputeRef.current(true);
+    void runLocalComputeRef.current(true);
     void ingestor.start().then(() => {
-      void runComputeRef.current(true);
+      void runLocalComputeRef.current(true);
     });
 
     return () => {
       if (recomputeTimerRef.current !== null) clearTimeout(recomputeTimerRef.current);
       ingestor.stop();
       worker.dispose();
+      ingestorRef.current = null;
+      workerRef.current = null;
     };
-  }, [refreshProfilesFromDb]);
+  }, [dataMode, refreshProfilesFromDb]);
 
+  // Trigger query whenever filters change
   useEffect(() => {
+    if (dataMode === 'detecting') return;
     const timer = setTimeout(() => {
-      void runCompute(false);
+      if (dataMode === 'server') {
+        void runServerFetch();
+      } else {
+        void runLocalCompute(false);
+      }
     }, 40);
     return () => clearTimeout(timer);
-  }, [runCompute]);
+  }, [dataMode, runServerFetch, runLocalCompute]);
 
   const handleSearch = (nextQuery: string) => {
     setQuery(nextQuery);
@@ -209,13 +320,18 @@ export const App: React.FC = () => {
   const openSettings = () => {
     setReturnScreen(screen === 'settings' ? 'home' : screen);
     setScreen('settings');
+    if (dataMode === 'server') {
+      void probeServerStatus().then((status) => {
+        if (status) applyServerStatus(status);
+      });
+    }
   };
 
   const handleDig = async (region: 'all' | RelayRegion) => {
     const ing = ingestorRef.current;
     if (!ing) return;
     const count = await ing.digOlder(region);
-    await runCompute(true);
+    await runLocalCompute(true);
     showToast(`${count.toLocaleString()} 件の過去ログを追加しました`);
   };
 
@@ -228,7 +344,7 @@ export const App: React.FC = () => {
       if (res.matched > 0 && windowFilter !== 'all') {
         setWindowFilter('all');
       }
-      await runCompute(true);
+      await runLocalCompute(true);
       showToast(
         res.matched > 0
           ? `${res.matched} 件＋周辺 ${res.context} 件を追加取得しました`
@@ -241,15 +357,40 @@ export const App: React.FC = () => {
 
   const handleLoadThread = useCallback(
     async (eventIds: string[], reloadFromDb = false) => {
+      if (dataMode === 'server') {
+        const targetId = selectedFrontRef.current?.id || eventIds[0];
+        if (!targetId) return { events: [], edges: [] };
+        const detail = await fetchServerFrontDetail(targetId);
+        mergeProfiles(detail.profiles);
+        return { events: detail.events, edges: detail.edges };
+      }
+
       const worker = workerRef.current;
       if (!worker) return { events: [], edges: [] };
       const res = await worker.getThread(eventIds, reloadFromDb);
       return { events: res.events, edges: res.edges };
     },
-    [],
+    [dataMode, mergeProfiles],
   );
 
   const handleBackfillFront = async (eventIds: string[], pubkeys: string[]) => {
+    if (dataMode === 'server') {
+      const targetId = selectedFrontRef.current?.id || eventIds[0];
+      if (!targetId) return 0;
+      const result = await triggerServerBackfill(targetId);
+      if (result.status === 'cooldown') {
+        showToast(result.message);
+        return 0;
+      }
+      mergeProfiles(result.data.profiles);
+      if (result.data.foundEvents > 0) {
+        showToast(`${result.data.foundEvents} 件の欠損親ポストを補完しました`);
+      } else {
+        showToast('追加の欠損親ポストは見つかりませんでした');
+      }
+      return result.data.foundEvents;
+    }
+
     const ing = ingestorRef.current;
     if (!ing) return 0;
     const [foundEvents, foundProfiles] = await Promise.all([
@@ -257,7 +398,7 @@ export const App: React.FC = () => {
       ing.backfillProfiles(pubkeys),
     ]);
     if (foundProfiles > 0) await refreshProfilesFromDb();
-    if (foundEvents > 0) await runCompute(true);
+    if (foundEvents > 0) await runLocalCompute(true);
     return foundEvents;
   };
 
@@ -271,7 +412,7 @@ export const App: React.FC = () => {
       const text = await file.text();
       const imported = await importSnapshotJson(text, false);
       await refreshProfilesFromDb();
-      await runCompute(true);
+      await runLocalCompute(true);
       showToast(`${imported.events.toLocaleString()} 件を読み込みました`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '読み込みに失敗しました');
@@ -282,9 +423,11 @@ export const App: React.FC = () => {
     await clearAllData();
     setProfiles(new Map());
     setSelectedFront(null);
-    await runCompute(true);
+    await runLocalCompute(true);
     showToast('ローカル DB を初期化しました');
   };
+
+  const isServerMode = dataMode === 'server';
 
   return (
     <div className="app-root">
@@ -317,18 +460,20 @@ export const App: React.FC = () => {
                 query={query}
                 fronts={fronts}
                 profiles={profiles}
+                serverMode={isServerMode}
                 backfilling={ingestorState.backfilling}
                 nip50Searching={nip50Searching}
                 onSelectFront={(front) => {
                   setSelectedFront(front);
                   setScreen('thread');
-                  if (front.breakdown.missing_parent_ids.length > 0) {
+                  if (!isServerMode && front.breakdown.missing_parent_ids.length > 0) {
                     void handleBackfillFront(
                       front.breakdown.missing_parent_ids,
                       front.authorPubkeys,
                     );
                   }
                 }}
+                onRefresh={() => void runServerFetch()}
                 onNip50Search={() => void handleNip50Search()}
                 onDigJp={() => void handleDig('jp')}
                 onDigAll={() => void handleDig('all')}
@@ -349,6 +494,8 @@ export const App: React.FC = () => {
 
             {screen === 'settings' && (
               <SettingsView
+                serverMode={isServerMode}
+                serverStatus={serverStatus}
                 ingestorState={ingestorState}
                 stats={stats}
                 theme={theme}

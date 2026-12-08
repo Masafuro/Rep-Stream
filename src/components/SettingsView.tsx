@@ -1,9 +1,12 @@
 import React, { useRef, useState } from 'react';
+import type { ServerStatusResponse } from '../api/serverClient';
 import type { RelayRegion } from '../config/relays';
 import type { IngestorState } from '../nostr/ingestor';
 import { formatSpanHours } from '../utils/format';
 
 interface SettingsViewProps {
+  serverMode?: boolean;
+  serverStatus?: ServerStatusResponse | null;
   ingestorState: IngestorState;
   stats: {
     totalEvents: number;
@@ -26,6 +29,8 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  serverMode = false,
+  serverStatus = null,
   ingestorState,
   stats,
   theme,
@@ -50,6 +55,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onAddRelay(newUrl.trim(), newRegion);
     setNewUrl('');
   };
+
+  if (serverMode) {
+    const relays = serverStatus?.relays ?? [];
+    const recent1h = serverStatus?.ingest.recent1h;
+    return (
+      <div className="settings-column">
+        <div className="reader-topbar">
+          <button className="inline-action-link" onClick={onBack}>
+            ← 戻る
+          </button>
+          <span className="settings-heading">RepStream サーバー状況・設定</span>
+        </div>
+
+        <section className="settings-section">
+          <h3>常駐インデックス（過去 {serverStatus?.policy.retentionDays ?? 14} 日間）</h3>
+          <p className="settings-meta">
+            蓄積投稿: <strong>{stats.totalEvents.toLocaleString()}</strong> 件 / 参照エッジ:{' '}
+            <strong>{stats.totalEdges.toLocaleString()}</strong> 件 / 著者:{' '}
+            <strong>{stats.totalAuthors.toLocaleString()}</strong> 人 / 時間幅:{' '}
+            <strong>{formatSpanHours(stats.earliestTs, stats.latestTs)}</strong>
+            {serverStatus ? ` / DB: ${serverStatus.storage.dbSizeMb.toFixed(2)} MB` : ''}
+          </p>
+          {recent1h && (
+            <p className="settings-meta">
+              直近1時間: 受信 <strong>{recent1h.totalReceived.toLocaleString()}</strong> 件（機械除外{' '}
+              {recent1h.machineDropRatePct}% / 孤立メモリ保持 {recent1h.isolatedRatePct}% / 返信{' '}
+              {recent1h.replyCount.toLocaleString()} / 引用 {recent1h.quoteCount.toLocaleString()}）
+            </p>
+          )}
+        </section>
+
+        <section className="settings-section">
+          <h3>サーバー接続リレー（Read-Only）</h3>
+          <div className="settings-relay-list">
+            {relays.map((r) => (
+              <div key={r.url} className="settings-relay-row">
+                <span className="settings-relay-url mono">{r.url}</span>
+                <span className="settings-relay-region">{r.region.toUpperCase()}</span>
+                <span className="settings-relay-state mono">
+                  {r.state} ({r.receivedCount.toLocaleString()})
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="settings-section">
+          <h3>表示設定</h3>
+          <div className="settings-btn-row">
+            <button className="classic-btn classic-btn-sm" onClick={onToggleTheme}>
+              テーマ切替（現在: {theme === 'light' ? 'ライト' : 'ダーク'}）
+            </button>
+          </div>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="settings-column">

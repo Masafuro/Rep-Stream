@@ -25,7 +25,7 @@ const WINDOWS: Array<{ id: TimeWindow; label: string }> = [
   { id: '24h', label: '24時間' },
   { id: '72h', label: '72時間' },
   { id: '7d', label: '1週間' },
-  { id: 'all', label: '全期間' },
+  { id: '14d', label: '14日間' },
 ];
 
 export const SerpHeader: React.FC<SerpHeaderProps> = ({

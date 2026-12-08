@@ -7,9 +7,11 @@ interface FrontBoardProps {
   query: string;
   fronts: FrontSummary[];
   profiles: Map<string, StoredProfile>;
+  serverMode?: boolean;
   backfilling: boolean;
   nip50Searching: boolean;
   onSelectFront: (front: FrontSummary) => void;
+  onRefresh?: () => void;
   onNip50Search: () => void;
   onDigJp: () => void;
   onDigAll: () => void;
@@ -48,9 +50,11 @@ export const FrontBoard: React.FC<FrontBoardProps> = ({
   query,
   fronts,
   profiles,
+  serverMode = false,
   backfilling,
   nip50Searching,
   onSelectFront,
+  onRefresh,
   onNip50Search,
   onDigJp,
   onDigAll,
@@ -70,7 +74,13 @@ export const FrontBoard: React.FC<FrontBoardProps> = ({
                 : '該当する議論がまだありません。'}
           </p>
           <p className="serp-empty-sub">
-            {query ? (
+            {serverMode ? (
+              <>
+                {query
+                  ? '別のキーワードや広い時間範囲（72時間・1週間・14日間）でお試しください。'
+                  : '常駐サーバーが 24 時間収集を続けています。少し時間をおくか、時間範囲を広げてご覧ください。'}
+              </>
+            ) : query ? (
               <>
                 <button
                   className="inline-action-link"
@@ -148,37 +158,55 @@ export const FrontBoard: React.FC<FrontBoardProps> = ({
       )}
 
       <div className="serp-bottom-actions">
-        {query.trim().length > 0 && (
+        {serverMode ? (
           <>
+            {onRefresh && (
+              <>
+                <button className="inline-action-link" onClick={onRefresh}>
+                  最新の集計を再読込
+                </button>
+                <span className="footer-sep">·</span>
+              </>
+            )}
+            <button className="inline-action-link" onClick={onOpenSettings}>
+              サーバー状況・設定
+            </button>
+          </>
+        ) : (
+          <>
+            {query.trim().length > 0 && (
+              <>
+                <button
+                  className="inline-action-link"
+                  disabled={nip50Searching}
+                  onClick={onNip50Search}
+                >
+                  {nip50Searching ? 'Nostr 全域を検索中...' : 'Nostr 全域から追加検索'}
+                </button>
+                <span className="footer-sep">·</span>
+              </>
+            )}
             <button
               className="inline-action-link"
-              disabled={nip50Searching}
-              onClick={onNip50Search}
+              disabled={backfilling}
+              onClick={onDigJp}
             >
-              {nip50Searching ? 'Nostr 全域を検索中...' : 'Nostr 全域から追加検索'}
+              {backfilling ? '取得中...' : 'さらに過去を取得 (JP)'}
             </button>
             <span className="footer-sep">·</span>
+            <button
+              className="inline-action-link"
+              disabled={backfilling}
+              onClick={onDigAll}
+            >
+              さらに過去を取得 (全域)
+            </button>
+            <span className="footer-sep">·</span>
+            <button className="inline-action-link" onClick={onOpenSettings}>
+              設定
+            </button>
           </>
         )}
-        <button
-          className="inline-action-link"
-          disabled={backfilling}
-          onClick={onDigJp}
-        >
-          {backfilling ? '取得中...' : 'さらに過去を取得 (JP)'}
-        </button>
-        <span className="footer-sep">·</span>
-        <button
-          className="inline-action-link"
-          disabled={backfilling}
-          onClick={onDigAll}
-        >
-          さらに過去を取得 (全域)
-        </button>
-        <span className="footer-sep">·</span>
-        <button className="inline-action-link" onClick={onOpenSettings}>
-          設定
-        </button>
       </div>
     </div>
   );
