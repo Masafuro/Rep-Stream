@@ -1,0 +1,42 @@
+[
+  {
+    "url": "wss://nos.lol",
+    "label": "nos.lol",
+    "region": "global",
+    "enabled": true,
+    "initialPages": 2,
+    "digPages": 2
+  },
+  {
+    "url": "wss://relay.primal.net",
+    "label": "primal.net",
+    "region": "global",
+    "enabled": true,
+    "initialPages": 2,
+    "digPages": 2
+  },
+  {
+    "url": "wss://nostr.mom",
+    "label": "nostr.mom",
+    "region": "global",
+    "enabled": true,
+    "initialPages": 2,
+    "digPages": 2
+  },
+  {
+    "url": "wss://yabu.me",
+    "label": "yabu.me (JP)",
+    "region": "jp",
+    "enabled": true,
+    "initialPages": 3,
+    "digPages": 4
+  },
+  {
+    "url": "wss://r.kojira.io",
+    "label": "r.kojira.io (JP)",
+    "region": "jp",
+    "enabled": true,
+    "initialPages": 3,
+    "digPages": 4
+  }
+]

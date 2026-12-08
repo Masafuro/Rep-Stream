@@ -4,7 +4,7 @@ export type EdgeType = 'reply' | 'root' | 'quote';
 
 export type ModelId = 'A' | 'B' | 'D' | 'E';
 
-export type TimeWindow = '1h' | '3h' | '24h' | '72h' | '7d' | '30d' | 'all';
+export type TimeWindow = '1h' | '3h' | '24h' | '72h' | '7d' | '14d' | '30d' | 'all';
 
 export type RegionFilter = 'all' | 'global' | 'jp';
 
@@ -167,6 +167,7 @@ export const WINDOW_SECONDS: Record<TimeWindow, number | null> = {
   '24h': 24 * 3600,
   '72h': 72 * 3600,
   '7d': 7 * 24 * 3600,
+  '14d': 14 * 24 * 3600,
   '30d': 30 * 24 * 3600,
   all: null,
 };

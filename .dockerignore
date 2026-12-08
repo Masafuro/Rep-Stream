@@ -4,6 +4,7 @@
 .dockerignore
 node_modules
 dist
+dist-server
 dev-dist
 coverage
 data

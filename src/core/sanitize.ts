@@ -6,16 +6,22 @@ const HASHTAG_REGEX = /(^|\s)#[^\s#]+/g;
 const BASE64_HEX_TOKEN_REGEX = /^[A-Za-z0-9+/=_-]{40,}$/;
 
 export const MAX_FUTURE_SKEW_SEC = 300;
+export const DEFAULT_RETENTION_DAYS = 14;
+export const DEFAULT_RETENTION_SEC = DEFAULT_RETENTION_DAYS * 24 * 3600;
 export const MAX_HISTORY_AGE_SEC = 30 * 24 * 3600;
 
 /**
  * Check whether event timestamp is within acceptable bounds:
- * [now - 30d, now + 300s]
+ * [now - maxAgeSec, now + 300s]
  */
-export function isValidTimestamp(createdAt: number, nowSec: number): boolean {
+export function isValidTimestamp(
+  createdAt: number,
+  nowSec: number,
+  maxAgeSec: number = MAX_HISTORY_AGE_SEC,
+): boolean {
   if (!Number.isFinite(createdAt)) return false;
   if (createdAt > nowSec + MAX_FUTURE_SKEW_SEC) return false;
-  if (createdAt < nowSec - MAX_HISTORY_AGE_SEC) return false;
+  if (createdAt < nowSec - maxAgeSec) return false;
   return true;
 }
 

@@ -6,10 +6,19 @@ services:
         VITE_BASE_PATH: /
     container_name: repstream
     restart: unless-stopped
+    stop_grace_period: 15s
+    mem_limit: 1536m
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      DATA_DIR: /data
+      RETENTION_DAYS: "14"
+    volumes:
+      - ./data:/data
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=16m
-      - /var/cache/nginx:noexec,nosuid,size=32m
+      - /tmp:noexec,nosuid,size=32m
     cap_drop:
       - ALL
     security_opt:
