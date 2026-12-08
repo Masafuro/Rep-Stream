@@ -1,6 +1,38 @@
+# Dependencies & build outputs
 node_modules
 dist
 dev-dist
-*.local
-.DS_Store
 coverage
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+cloudflared/
+tunnel*.json
+credentials*.json
+
+# Local overrides
+*.local
+docker-compose.override.yml
+compose.override.yml
+
+# Runtime data & SQLite databases
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+
