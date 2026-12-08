@@ -1,0 +1,21 @@
+services:
+  repstream:
+    build:
+      context: .
+      args:
+        VITE_BASE_PATH: /
+    container_name: repstream
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+      - /var/cache/nginx:noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
