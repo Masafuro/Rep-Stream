@@ -6,21 +6,21 @@ interface RepStreamLogoProps {
 }
 
 const LETTERS: Array<{ ch: string; cls: string }> = [
-  { ch: 'R', cls: 'g-blue' },
-  { ch: 'e', cls: 'g-red' },
-  { ch: 'p', cls: 'g-yellow' },
-  { ch: 'S', cls: 'g-blue' },
-  { ch: 't', cls: 'g-green' },
-  { ch: 'r', cls: 'g-red' },
-  { ch: 'e', cls: 'g-blue' },
-  { ch: 'a', cls: 'g-yellow' },
-  { ch: 'm', cls: 'g-green' },
+  { ch: 'R', cls: 'c-blue' },
+  { ch: 'e', cls: 'c-red' },
+  { ch: 'p', cls: 'c-yellow' },
+  { ch: 'S', cls: 'c-blue' },
+  { ch: 't', cls: 'c-green' },
+  { ch: 'r', cls: 'c-red' },
+  { ch: 'e', cls: 'c-blue' },
+  { ch: 'a', cls: 'c-yellow' },
+  { ch: 'm', cls: 'c-green' },
 ];
 
 export const RepStreamLogo: React.FC<RepStreamLogoProps> = ({ size = 'lg', onClick }) => {
   return (
     <span
-      className={`rs-logo rs-logo-${size}`}
+      className={`classic-logo classic-logo-${size}`}
       onClick={onClick}
       role={onClick ? 'button' : undefined}
       tabIndex={onClick ? 0 : undefined}

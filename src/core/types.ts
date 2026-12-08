@@ -141,7 +141,10 @@ export interface FrontSummary {
   eventIds: string[];
   authorPubkeys: string[];
   topEventId: string;
+  /** Primary headline text (lead / most referenced post) */
   snippet: string;
+  /** Secondary excerpt from another substantive post in the front (for non-duplicate SERP body) */
+  secondarySnippet?: string;
   /** Matched post excerpt when a search query is active */
   matchedSnippet?: string;
   /** Number of posts in this front matching the search query */

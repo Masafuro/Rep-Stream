@@ -450,12 +450,27 @@ export function extractFronts(
 
     const missingIds = Array.from(componentMissingIds.get(compRoot) ?? []);
 
+    // Pick a secondary substantive post (different from topEvent) so SERP body complements the headline
+    let secondaryEvent: StoredEvent | null = null;
+    for (const ev of evList) {
+      if (ev.id === topEvent.id) continue;
+      if (!secondaryEvent || ev.clean_len > secondaryEvent.clean_len) {
+        secondaryEvent = ev;
+      }
+    }
+
+    const cleanFlat = (s: string, max: number) => {
+      const flat = s.replace(/\s+/g, ' ').trim();
+      return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+    };
+
     fronts.push({
       id: topEvent.id,
       eventIds: evList.map((e) => e.id),
       authorPubkeys,
       topEventId: topEvent.id,
-      snippet: topEvent.content.replace(/\s+/g, ' ').trim().slice(0, 180),
+      snippet: cleanFlat(topEvent.content, 140),
+      secondarySnippet: secondaryEvent ? cleanFlat(secondaryEvent.content, 200) : undefined,
       matchedSnippet: searchMatch.matchedSnippet,
       matchedPostCount: searchMatch.matchedPostCount || undefined,
       latestTs,

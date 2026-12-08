@@ -2,47 +2,38 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_RELAYS, type RelayRegion } from './config/relays';
 import {
   DEFAULT_MATH_PARAMS,
-  type AuthorMetrics,
   type FrontSummary,
-  type MathParams,
-  type ModelId,
   type RegionFilter,
   type StoredProfile,
   type TimeWindow,
-  type TrendingTerm,
 } from './core/types';
-import { AuthorDiagnostics } from './components/AuthorDiagnostics';
 import { FrontBoard } from './components/FrontBoard';
-import { FrontInspector } from './components/FrontInspector';
 import { SearchHome } from './components/SearchHome';
-import { SerpHeader, type SerpTab } from './components/SerpHeader';
+import { SerpHeader } from './components/SerpHeader';
+import { SettingsView } from './components/SettingsView';
+import { ThreadReader } from './components/ThreadReader';
 import { NostrIngestor, type IngestorState } from './nostr/ingestor';
 import { clearAllData, db } from './storage/db';
 import { downloadSnapshotFile, importSnapshotJson } from './storage/snapshot';
 import { MathWorkerClient } from './worker/mathClient';
 
+type Screen = 'home' | 'results' | 'thread' | 'settings';
+
 export const App: React.FC = () => {
-  const [page, setPage] = useState<'home' | 'results'>('home');
-  const [activeTab, setActiveTab] = useState<SerpTab>('fronts');
+  const [screen, setScreen] = useState<Screen>('home');
+  const [returnScreen, setReturnScreen] = useState<Screen>('home');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('repstream_theme');
     return saved === 'dark' ? 'dark' : 'light';
   });
 
   const [query, setQuery] = useState('');
-  const [showTools, setShowTools] = useState(false);
   const [windowFilter, setWindowFilter] = useState<TimeWindow>('24h');
   const [regionFilter, setRegionFilter] = useState<RegionFilter>('all');
-  const [modelId, setModelId] = useState<ModelId>('E');
-  const [params, setParams] = useState<MathParams>({ ...DEFAULT_MATH_PARAMS });
 
   const [fronts, setFronts] = useState<FrontSummary[]>([]);
-  const [trendingTerms, setTrendingTerms] = useState<TrendingTerm[]>([]);
-  const [prevRanks, setPrevRanks] = useState<Map<string, number>>(new Map());
-  const [authors, setAuthors] = useState<AuthorMetrics[]>([]);
   const [profiles, setProfiles] = useState<Map<string, StoredProfile>>(new Map());
-  const [selectedFrontId, setSelectedFrontId] = useState<string | null>(null);
-  const [isComputing, setIsComputing] = useState(false);
+  const [selectedFront, setSelectedFront] = useState<FrontSummary | null>(null);
   const [nip50Searching, setNip50Searching] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -58,7 +49,7 @@ export const App: React.FC = () => {
   const [ingestorState, setIngestorState] = useState<IngestorState>({
     running: false,
     backfilling: false,
-    statusMessage: '初期化中...',
+    statusMessage: '',
     relays: DEFAULT_RELAYS.map((r) => ({
       ...r,
       state: 'idle',
@@ -70,7 +61,6 @@ export const App: React.FC = () => {
 
   const ingestorRef = useRef<NostrIngestor | null>(null);
   const workerRef = useRef<MathWorkerClient | null>(null);
-  const frontsRef = useRef<FrontSummary[]>([]);
   const recomputeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestReqIdRef = useRef(0);
 
@@ -83,7 +73,7 @@ export const App: React.FC = () => {
     setToast(msg);
     setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
-    }, 3500);
+    }, 3200);
   }, []);
 
   const refreshProfilesFromDb = useCallback(async () => {
@@ -93,33 +83,54 @@ export const App: React.FC = () => {
     setProfiles(map);
   }, []);
 
+  // Internal silent Model E scoring (auto-adjust sub_threshold for JP prose density)
+  const effectiveParams = useMemo(
+    () => ({
+      ...DEFAULT_MATH_PARAMS,
+      sub_threshold: regionFilter === 'jp' ? 18 : DEFAULT_MATH_PARAMS.sub_threshold,
+    }),
+    [regionFilter],
+  );
+
   const runCompute = useCallback(
     async (reloadFromDb: boolean) => {
       const worker = workerRef.current;
       if (!worker) return;
       const myToken = ++latestReqIdRef.current;
-      setIsComputing(true);
 
       const res = await worker.compute({
         reloadFromDb,
         query,
         window: windowFilter,
         region: regionFilter,
-        model: modelId,
-        params,
+        model: 'E',
+        params: effectiveParams,
         limit: 50,
       });
 
       if (myToken !== latestReqIdRef.current) return;
 
-      const nextPrevRanks = new Map<string, number>();
-      frontsRef.current.forEach((f, idx) => nextPrevRanks.set(f.id, idx + 1));
-      setPrevRanks(nextPrevRanks);
-
-      frontsRef.current = res.fronts;
       setFronts(res.fronts);
-      setTrendingTerms(res.trendingTerms);
-      setAuthors(res.authors);
+      // Only update selectedFront when new eventIds actually arrive (avoids needless re-renders)
+      setSelectedFront((prev) => {
+        if (!prev) return null;
+        const prevSet = new Set(prev.eventIds);
+        const updated = res.fronts.find(
+          (f) => f.id === prev.id || f.eventIds.some((id) => prevSet.has(id)),
+        );
+        if (!updated) return prev;
+        const hasNewEvent = updated.eventIds.some((id) => !prevSet.has(id));
+        if (!hasNewEvent) return prev;
+        const mergedIds = Array.from(new Set([...prev.eventIds, ...updated.eventIds]));
+        const mergedAuthors = Array.from(
+          new Set([...updated.authorPubkeys, ...prev.authorPubkeys]),
+        );
+        return {
+          ...updated,
+          eventIds: mergedIds,
+          authorPubkeys: mergedAuthors,
+        };
+      });
       setStats({
         totalEvents: res.stats.totalEvents,
         totalEdges: res.stats.totalEdges,
@@ -128,37 +139,40 @@ export const App: React.FC = () => {
         latestTs: res.stats.latestTs,
         computeMs: res.stats.computeMs,
       });
-      setIsComputing(false);
 
-      // Lazily backfill kind:0 profiles for top visible fronts & authors
       const ingestor = ingestorRef.current;
       if (ingestor && res.fronts.length > 0) {
         const pubkeys = new Set<string>();
         for (const f of res.fronts.slice(0, 20)) {
-          for (const pk of f.authorPubkeys.slice(0, 5)) pubkeys.add(pk);
+          for (const pk of f.authorPubkeys.slice(0, 4)) pubkeys.add(pk);
         }
-        for (const a of res.authors.slice(0, 30)) pubkeys.add(a.pubkey);
         void ingestor.backfillProfiles(Array.from(pubkeys)).then((count) => {
           if (count > 0) void refreshProfilesFromDb();
         });
       }
     },
-    [query, windowFilter, regionFilter, modelId, params, refreshProfilesFromDb],
+    [query, windowFilter, regionFilter, effectiveParams, refreshProfilesFromDb],
   );
 
   const runComputeRef = useRef(runCompute);
   runComputeRef.current = runCompute;
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
 
   useEffect(() => {
     const worker = new MathWorkerClient();
     workerRef.current = worker;
 
     const scheduleDbRecompute = () => {
+      // Pause periodic full recompute while user is reading a thread
+      if (screenRef.current === 'thread') return;
       if (recomputeTimerRef.current !== null) return;
       recomputeTimerRef.current = setTimeout(() => {
         recomputeTimerRef.current = null;
-        void runComputeRef.current(true);
-      }, 1800);
+        if (screenRef.current !== 'thread') {
+          void runComputeRef.current(true);
+        }
+      }, 2000);
     };
 
     const ingestor = new NostrIngestor(DEFAULT_RELAYS, {
@@ -174,9 +188,7 @@ export const App: React.FC = () => {
     });
 
     return () => {
-      if (recomputeTimerRef.current !== null) {
-        clearTimeout(recomputeTimerRef.current);
-      }
+      if (recomputeTimerRef.current !== null) clearTimeout(recomputeTimerRef.current);
       ingestor.stop();
       worker.dispose();
     };
@@ -185,35 +197,18 @@ export const App: React.FC = () => {
   useEffect(() => {
     const timer = setTimeout(() => {
       void runCompute(false);
-    }, 45);
+    }, 40);
     return () => clearTimeout(timer);
   }, [runCompute]);
 
-  const authorMetricsMap = useMemo(() => {
-    const map = new Map<string, AuthorMetrics>();
-    for (const a of authors) map.set(a.pubkey, a);
-    return map;
-  }, [authors]);
-
-  const selectedFront = useMemo(
-    () => fronts.find((f) => f.id === selectedFrontId) ?? null,
-    [fronts, selectedFrontId],
-  );
-
-  const handleSearchNavigate = (nextQuery: string) => {
+  const handleSearch = (nextQuery: string) => {
     setQuery(nextQuery);
-    setPage('results');
-    setActiveTab('fronts');
+    setScreen('results');
   };
 
-  const handleToggleIngest = () => {
-    const ing = ingestorRef.current;
-    if (!ing) return;
-    if (ingestorState.running) {
-      ing.stop();
-    } else {
-      void ing.start();
-    }
+  const openSettings = () => {
+    setReturnScreen(screen === 'settings' ? 'home' : screen);
+    setScreen('settings');
   };
 
   const handleDig = async (region: 'all' | RelayRegion) => {
@@ -221,11 +216,7 @@ export const App: React.FC = () => {
     if (!ing) return;
     const count = await ing.digOlder(region);
     await runCompute(true);
-    showToast(
-      region === 'jp'
-        ? `JP リレーから ${count.toLocaleString()} 件を過去掘りしました`
-        : `全リレーから ${count.toLocaleString()} 件を過去掘りしました`,
-    );
+    showToast(`${count.toLocaleString()} 件の過去ログを追加しました`);
   };
 
   const handleNip50Search = async () => {
@@ -234,38 +225,29 @@ export const App: React.FC = () => {
     setNip50Searching(true);
     try {
       const res = await ing.searchRelays(query);
-      if (windowFilter !== 'all' && res.matched > 0) {
+      if (res.matched > 0 && windowFilter !== 'all') {
         setWindowFilter('all');
       }
       await runCompute(true);
       showToast(
         res.matched > 0
-          ? `NIP-50 検索で ${res.matched} 件＋周辺スレッド ${res.context} 件を取り込みました`
-          : 'NIP-50 検索リレーから追加の一致イベントは見つかりませんでした',
+          ? `${res.matched} 件＋周辺 ${res.context} 件を追加取得しました`
+          : '追加の一致イベントは見つかりませんでした',
       );
     } finally {
       setNip50Searching(false);
     }
   };
 
-  const handleExportSnapshot = async () => {
-    const count = await downloadSnapshotFile();
-    showToast(`スナップショットを保存しました (${count.toLocaleString()} イベント)`);
-  };
-
-  const handleImportSnapshot = async (file: File) => {
-    try {
-      const text = await file.text();
-      const imported = await importSnapshotJson(text, false);
-      await refreshProfilesFromDb();
-      await runCompute(true);
-      showToast(
-        `スナップショットを読み込みました (${imported.events.toLocaleString()} ev / ${imported.edges.toLocaleString()} edges)`,
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'スナップショットの読み込みに失敗しました');
-    }
-  };
+  const handleLoadThread = useCallback(
+    async (eventIds: string[], reloadFromDb = false) => {
+      const worker = workerRef.current;
+      if (!worker) return { events: [], edges: [] };
+      const res = await worker.getThread(eventIds, reloadFromDb);
+      return { events: res.events, edges: res.edges };
+    },
+    [],
+  );
 
   const handleBackfillFront = async (eventIds: string[], pubkeys: string[]) => {
     const ing = ingestorRef.current;
@@ -279,85 +261,67 @@ export const App: React.FC = () => {
     return foundEvents;
   };
 
+  const handleExportSnapshot = async () => {
+    const count = await downloadSnapshotFile();
+    showToast(`JSON を保存しました (${count.toLocaleString()} 件)`);
+  };
+
+  const handleImportSnapshot = async (file: File) => {
+    try {
+      const text = await file.text();
+      const imported = await importSnapshotJson(text, false);
+      await refreshProfilesFromDb();
+      await runCompute(true);
+      showToast(`${imported.events.toLocaleString()} 件を読み込みました`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '読み込みに失敗しました');
+    }
+  };
+
   const handleClearDb = async () => {
     await clearAllData();
     setProfiles(new Map());
-    setSelectedFrontId(null);
+    setSelectedFront(null);
     await runCompute(true);
-    showToast('ローカル IndexedDB を初期化しました');
+    showToast('ローカル DB を初期化しました');
   };
 
   return (
-    <div className="app-shell">
-      {page === 'home' ? (
+    <div className="app-root">
+      {screen === 'home' ? (
         <SearchHome
           initialQuery={query}
-          trendingTerms={trendingTerms}
-          ingestorState={ingestorState}
-          stats={stats}
-          theme={theme}
-          onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-          onSearch={handleSearchNavigate}
-          onOpenDiagnostics={() => {
-            setPage('results');
-            setActiveTab('diagnostics');
-          }}
-          onOpenRelays={() => {
-            setPage('results');
-            setActiveTab('relays');
-          }}
-          onDigJp={() => void handleDig('jp')}
-          onDigAll={() => void handleDig('all')}
-          onExportSnapshot={() => void handleExportSnapshot()}
-          onImportSnapshot={(file) => void handleImportSnapshot(file)}
+          totalEvents={stats.totalEvents}
+          backfilling={ingestorState.backfilling}
+          onSearch={handleSearch}
+          onOpenSettings={openSettings}
         />
       ) : (
         <>
           <SerpHeader
             query={query}
-            activeTab={activeTab}
-            hasSelectedFront={Boolean(selectedFront)}
-            showTools={showTools}
-            theme={theme}
-            ingestorState={ingestorState}
-            onGoHome={() => setPage('home')}
-            onSubmitQuery={(next) => setQuery(next)}
-            onSelectTab={setActiveTab}
-            onToggleTools={() => setShowTools((v) => !v)}
-            onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-            onToggleIngest={handleToggleIngest}
-            onDigJp={() => void handleDig('jp')}
-            onDigAll={() => void handleDig('all')}
-            onExportSnapshot={() => void handleExportSnapshot()}
-            onImportSnapshot={(file) => void handleImportSnapshot(file)}
+            region={regionFilter}
+            window={windowFilter}
+            resultCount={fronts.length}
+            computeMs={stats.computeMs}
+            showFilterBar={screen === 'results'}
+            onGoHome={() => setScreen('home')}
+            onSubmitQuery={handleSearch}
+            onRegionChange={setRegionFilter}
+            onWindowChange={setWindowFilter}
           />
 
-          <main className="serp-main">
-            {activeTab === 'fronts' && (
+          <main className="page-body">
+            {screen === 'results' && (
               <FrontBoard
                 query={query}
                 fronts={fronts}
-                trendingTerms={trendingTerms}
-                prevRanks={prevRanks}
                 profiles={profiles}
-                authorMetrics={authorMetricsMap}
-                window={windowFilter}
-                region={regionFilter}
-                model={modelId}
-                params={params}
-                showTools={showTools}
-                isComputing={isComputing}
                 backfilling={ingestorState.backfilling}
                 nip50Searching={nip50Searching}
-                statusMessage={ingestorState.statusMessage}
-                stats={stats}
-                onWindowChange={setWindowFilter}
-                onRegionChange={setRegionFilter}
-                onModelChange={setModelId}
-                onParamsChange={setParams}
                 onSelectFront={(front) => {
-                  setSelectedFrontId(front.id);
-                  setActiveTab('inspector');
+                  setSelectedFront(front);
+                  setScreen('thread');
                   if (front.breakdown.missing_parent_ids.length > 0) {
                     void handleBackfillFront(
                       front.breakdown.missing_parent_ids,
@@ -365,30 +329,45 @@ export const App: React.FC = () => {
                     );
                   }
                 }}
-                onQuickSearch={(term) => setQuery(term)}
                 onNip50Search={() => void handleNip50Search()}
+                onDigJp={() => void handleDig('jp')}
+                onDigAll={() => void handleDig('all')}
+                onOpenSettings={openSettings}
               />
             )}
 
-            {activeTab === 'inspector' && selectedFront && (
-              <FrontInspector
+            {screen === 'thread' && selectedFront && (
+              <ThreadReader
                 front={selectedFront}
                 profiles={profiles}
-                authorMetrics={authorMetricsMap}
                 theme={theme}
-                onBack={() => setActiveTab('fronts')}
+                onLoadThread={handleLoadThread}
+                onBack={() => setScreen('results')}
                 onBackfillFront={handleBackfillFront}
               />
             )}
 
-            {(activeTab === 'diagnostics' || activeTab === 'relays') && (
-              <AuthorDiagnostics
-                mode={activeTab === 'relays' ? 'relays' : 'authors'}
-                authors={authors}
-                profiles={profiles}
+            {screen === 'settings' && (
+              <SettingsView
                 ingestorState={ingestorState}
-                onToggleRelay={(url, enabled) => void ingestorRef.current?.toggleRelay(url, enabled)}
+                stats={stats}
+                theme={theme}
+                onBack={() => setScreen(returnScreen)}
+                onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+                onToggleIngest={() => {
+                  const ing = ingestorRef.current;
+                  if (!ing) return;
+                  if (ingestorState.running) ing.stop();
+                  else void ing.start();
+                }}
+                onToggleRelay={(url, enabled) =>
+                  void ingestorRef.current?.toggleRelay(url, enabled)
+                }
                 onAddRelay={(url, region) => void ingestorRef.current?.addRelay(url, region)}
+                onDigJp={() => void handleDig('jp')}
+                onDigAll={() => void handleDig('all')}
+                onExportSnapshot={() => void handleExportSnapshot()}
+                onImportSnapshot={(file) => void handleImportSnapshot(file)}
                 onClearDb={() => void handleClearDb()}
               />
             )}
@@ -396,7 +375,7 @@ export const App: React.FC = () => {
         </>
       )}
 
-      {toast && <div className="toast-banner">{toast}</div>}
+      {toast && <div className="minimal-toast">{toast}</div>}
     </div>
   );
 };

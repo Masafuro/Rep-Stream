@@ -1,20 +1,35 @@
 import type { MathParams, ModelId, RegionFilter, TimeWindow } from '../core/types';
-import type { WorkerComputeRequest, WorkerComputeResponse } from './math.worker';
+import type {
+  WorkerComputeRequest,
+  WorkerComputeResponse,
+  WorkerGetThreadRequest,
+  WorkerGetThreadResponse,
+  WorkerResponse,
+} from './math.worker';
 
 export class MathWorkerClient {
   private worker: Worker;
   private seq = 0;
-  private resolvers = new Map<number, (res: WorkerComputeResponse) => void>();
+  private computeResolvers = new Map<number, (res: WorkerComputeResponse) => void>();
+  private threadResolvers = new Map<number, (res: WorkerGetThreadResponse) => void>();
 
   constructor() {
     this.worker = new Worker(new URL('./math.worker.ts', import.meta.url), {
       type: 'module',
     });
-    this.worker.onmessage = (e: MessageEvent<WorkerComputeResponse>) => {
+    this.worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
       const res = e.data;
-      const resolve = this.resolvers.get(res.requestId);
+      if (res.type === 'getThread') {
+        const resolve = this.threadResolvers.get(res.requestId);
+        if (resolve) {
+          this.threadResolvers.delete(res.requestId);
+          resolve(res);
+        }
+        return;
+      }
+      const resolve = this.computeResolvers.get(res.requestId);
       if (resolve) {
-        this.resolvers.delete(res.requestId);
+        this.computeResolvers.delete(res.requestId);
         resolve(res);
       }
     };
@@ -31,6 +46,7 @@ export class MathWorkerClient {
   }): Promise<WorkerComputeResponse> {
     const requestId = ++this.seq;
     const req: WorkerComputeRequest = {
+      type: 'compute',
       requestId,
       reloadFromDb: input.reloadFromDb,
       query: input.query,
@@ -42,13 +58,32 @@ export class MathWorkerClient {
     };
 
     return new Promise((resolve) => {
-      this.resolvers.set(requestId, resolve);
+      this.computeResolvers.set(requestId, resolve);
+      this.worker.postMessage(req);
+    });
+  }
+
+  getThread(
+    eventIds: string[],
+    reloadFromDb = false,
+  ): Promise<WorkerGetThreadResponse> {
+    const requestId = ++this.seq;
+    const req: WorkerGetThreadRequest = {
+      type: 'getThread',
+      requestId,
+      eventIds,
+      reloadFromDb,
+    };
+
+    return new Promise((resolve) => {
+      this.threadResolvers.set(requestId, resolve);
       this.worker.postMessage(req);
     });
   }
 
   dispose(): void {
     this.worker.terminate();
-    this.resolvers.clear();
+    this.computeResolvers.clear();
+    this.threadResolvers.clear();
   }
 }
