@@ -350,6 +350,23 @@ export function createApp(options: {
     return c.json({ authors, profiles }, 200);
   });
 
+  // Single author Read-Only lookup (for showing own Rep(v) in account sheet)
+  app.get('/api/authors/:pubkey', (c) => {
+    c.header('Cache-Control', 'no-store');
+    const pubkey = c.req.param('pubkey').toLowerCase();
+    if (!isHex64(pubkey)) {
+      return c.json({ error: 'Invalid pubkey (expected 64-char hex)' }, 400);
+    }
+
+    const metrics = repo.getAuthorMetric(pubkey);
+    const profiles = repo.getProfilesByPubkeys([pubkey]);
+    return c.json({
+      pubkey,
+      metrics,
+      profile: profiles[0] ?? null,
+    });
+  });
+
   // Explicit 404 JSON for unknown /api/* routes (never fall back to index.html)
   app.all('/api/*', (c) => {
     c.header('Cache-Control', 'no-store');

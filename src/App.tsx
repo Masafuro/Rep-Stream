@@ -15,6 +15,7 @@ import {
   type TimeWindow,
 } from './core/types';
 import { FrontBoard } from './components/FrontBoard';
+import { LoginView } from './components/LoginView';
 import { SearchHome } from './components/SearchHome';
 import { SerpHeader } from './components/SerpHeader';
 import { SettingsView } from './components/SettingsView';
@@ -24,7 +25,7 @@ import { clearAllData, db } from './storage/db';
 import { downloadSnapshotFile, importSnapshotJson } from './storage/snapshot';
 import { MathWorkerClient } from './worker/mathClient';
 
-type Screen = 'home' | 'results' | 'thread' | 'settings';
+type Screen = 'home' | 'results' | 'thread' | 'settings' | 'login';
 type DataMode = 'detecting' | 'server' | 'local';
 
 export const App: React.FC = () => {
@@ -318,13 +319,18 @@ export const App: React.FC = () => {
   };
 
   const openSettings = () => {
-    setReturnScreen(screen === 'settings' ? 'home' : screen);
+    setReturnScreen(screen === 'settings' || screen === 'login' ? 'home' : screen);
     setScreen('settings');
     if (dataMode === 'server') {
       void probeServerStatus().then((status) => {
         if (status) applyServerStatus(status);
       });
     }
+  };
+
+  const openLogin = () => {
+    setReturnScreen(screen === 'login' ? 'home' : screen);
+    setScreen('login');
   };
 
   const handleDig = async (region: 'all' | RelayRegion) => {
@@ -431,13 +437,23 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-root">
-      {screen === 'home' ? (
+      {screen === 'login' ? (
+        <LoginView
+          onSuccess={(label) => {
+            setScreen(returnScreen);
+            showToast(`ログインしました (${label})`);
+          }}
+          onCancel={() => setScreen(returnScreen)}
+        />
+      ) : screen === 'home' ? (
         <SearchHome
           initialQuery={query}
           totalEvents={stats.totalEvents}
           backfilling={ingestorState.backfilling}
           onSearch={handleSearch}
           onOpenSettings={openSettings}
+          onOpenLogin={openLogin}
+          onLoggedOut={() => showToast('ログアウトしました')}
         />
       ) : (
         <>
@@ -452,6 +468,8 @@ export const App: React.FC = () => {
             onSubmitQuery={handleSearch}
             onRegionChange={setRegionFilter}
             onWindowChange={setWindowFilter}
+            onOpenLogin={openLogin}
+            onLoggedOut={() => showToast('ログアウトしました')}
           />
 
           <main className="page-body">

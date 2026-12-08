@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { AccountBar } from './AccountBar';
 import { RepStreamLogo } from './RepStreamLogo';
 
 interface SearchHomeProps {
@@ -7,6 +8,8 @@ interface SearchHomeProps {
   backfilling: boolean;
   onSearch: (query: string) => void;
   onOpenSettings: () => void;
+  onOpenLogin: () => void;
+  onLoggedOut: () => void;
 }
 
 export const SearchHome: React.FC<SearchHomeProps> = ({
@@ -15,6 +18,8 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
   backfilling,
   onSearch,
   onOpenSettings,
+  onOpenLogin,
+  onLoggedOut,
 }) => {
   const [input, setInput] = useState(initialQuery);
 
@@ -25,6 +30,10 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
 
   return (
     <div className="home-page">
+      <header className="home-topbar">
+        <AccountBar onOpenLogin={onOpenLogin} onLoggedOut={onLoggedOut} />
+      </header>
+
       <main className="home-center">
         <div className="home-logo-wrap">
           <RepStreamLogo size="lg" />

@@ -91,6 +91,7 @@ export interface EventRepository {
 
   upsertProfiles(profiles: StoredProfile[]): number;
   replaceAuthorMetrics(metrics: AuthorMetrics[]): void;
+  getAuthorMetric(pubkey: string): AuthorMetrics | null;
   getTopAuthors(sort: AuthorSortKey, limit: number): AuthorMetrics[];
 
   getStorageSummary(nowSec: number): StorageSummary;

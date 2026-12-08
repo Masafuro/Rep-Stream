@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { RegionFilter, TimeWindow } from '../core/types';
+import { AccountBar } from './AccountBar';
 import { RepStreamLogo } from './RepStreamLogo';
 
 interface SerpHeaderProps {
@@ -13,6 +14,8 @@ interface SerpHeaderProps {
   onSubmitQuery: (nextQuery: string) => void;
   onRegionChange: (r: RegionFilter) => void;
   onWindowChange: (w: TimeWindow) => void;
+  onOpenLogin: () => void;
+  onLoggedOut: () => void;
 }
 
 const REGIONS: Array<{ id: RegionFilter; label: string }> = [
@@ -39,6 +42,8 @@ export const SerpHeader: React.FC<SerpHeaderProps> = ({
   onSubmitQuery,
   onRegionChange,
   onWindowChange,
+  onOpenLogin,
+  onLoggedOut,
 }) => {
   const [draft, setDraft] = useState(query);
 
@@ -67,6 +72,9 @@ export const SerpHeader: React.FC<SerpHeaderProps> = ({
             検索
           </button>
         </form>
+        <div className="serp-account-wrap">
+          <AccountBar onOpenLogin={onOpenLogin} onLoggedOut={onLoggedOut} />
+        </div>
       </div>
 
       {showFilterBar && (

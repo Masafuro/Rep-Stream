@@ -190,3 +190,26 @@ export async function triggerServerBackfill(
   }
   return { status: 'ok', data: (await res.json()) as ServerBackfillResponse };
 }
+
+export interface ServerAuthorInfoResponse {
+  pubkey: string;
+  metrics: AuthorMetrics | null;
+  profile: StoredProfile | null;
+}
+
+export async function fetchServerAuthorInfo(
+  pubkey: string,
+): Promise<ServerAuthorInfoResponse | null> {
+  try {
+    const res = await fetch(`/api/authors/${encodeURIComponent(pubkey)}`, {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    return (await res.json()) as ServerAuthorInfoResponse;
+  } catch {
+    return null;
+  }
+}

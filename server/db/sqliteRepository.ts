@@ -666,6 +666,15 @@ export class SqliteEventRepository implements EventRepository {
     tx(metrics);
   }
 
+  getAuthorMetric(pubkey: string): AuthorMetrics | null {
+    const row = this.db
+      .prepare(
+        'SELECT pubkey, pr_norm, n_eff, rep_score, clustering, med_reply_delay, in_deg, out_deg, post_count, window_days, computed_at FROM author_metrics WHERE pubkey = ?',
+      )
+      .get(pubkey.toLowerCase()) as AuthorMetrics | undefined;
+    return row ?? null;
+  }
+
   getTopAuthors(sort: AuthorSortKey, limit: number): AuthorMetrics[] {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     let orderClause = 'rep_score DESC';

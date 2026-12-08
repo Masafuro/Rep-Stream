@@ -226,6 +226,18 @@ describe('ServerIngestor, ServerScorer & Hono APIs (M1.2 + M2)', () => {
     const authorsBody = (await authorsRes.json()) as { authors: unknown[] };
     expect(authorsBody.authors.length).toBe(3);
     expect((await app.request('/api/authors?sort=invalid')).status).toBe(400);
+
+    // Single author lookup endpoint (for account sheet Rep(v))
+    const singleAuthorRes = await app.request(`/api/authors/${a1}`);
+    expect(singleAuthorRes.status).toBe(200);
+    expect(singleAuthorRes.headers.get('cache-control')).toBe('no-store');
+    const singleAuthorBody = (await singleAuthorRes.json()) as {
+      pubkey: string;
+      metrics: { rep_score: number } | null;
+    };
+    expect(singleAuthorBody.pubkey).toBe(a1);
+    expect(singleAuthorBody.metrics?.rep_score).toBeGreaterThan(0);
+    expect((await app.request('/api/authors/not-a-hex')).status).toBe(400);
   });
 
   it('serves /healthz, /api/status with security headers and no-store, and 404 JSON for unknown /api/*', async () => {
