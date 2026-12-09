@@ -1,3 +1,4 @@
+import { decode, npubEncode } from 'nostr-tools/nip19';
 import type { StoredProfile } from '../core/types';
 
 export function shortHex(hex: string, head = 6, tail = 4): string {
@@ -5,10 +6,116 @@ export function shortHex(hex: string, head = 6, tail = 4): string {
   return `${hex.slice(0, head)}…${hex.slice(-tail)}`;
 }
 
+export function shortNpub(pubkey: string): string {
+  if (!pubkey) return '';
+  if (pubkey.startsWith('npub1')) {
+    return pubkey.length > 18 ? `${pubkey.slice(0, 10)}…${pubkey.slice(-5)}` : pubkey;
+  }
+  try {
+    if (/^[0-9a-f]{64}$/i.test(pubkey)) {
+      const npub = npubEncode(pubkey.toLowerCase());
+      return `${npub.slice(0, 10)}…${npub.slice(-5)}`;
+    }
+  } catch {
+    // fall back to shortHex
+  }
+  return shortHex(pubkey, 6, 4);
+}
+
+export function formatNip05(nip05?: string): string | null {
+  if (!nip05) return null;
+  const trimmed = nip05.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith('_@') ? trimmed.slice(2) : trimmed;
+}
+
 export function displayAuthorName(pubkey: string, profile?: StoredProfile): string {
   if (profile?.display_name?.trim()) return profile.display_name.trim();
   if (profile?.name?.trim()) return profile.name.trim();
-  return shortHex(pubkey, 6, 4);
+  return shortNpub(pubkey);
+}
+
+/**
+ * Secondary handle line following standard Nostr viewer conventions:
+ * 1) nip05 (stripping leading `_@`)
+ * 2) `@name` when both `display_name` and a distinct `name` exist
+ * 3) shortened `npub1...` when a custom name is shown without nip05 (anti-impersonation)
+ * 4) null when primary name is already the shortened npub
+ */
+export function displayAuthorHandle(pubkey: string, profile?: StoredProfile): string | null {
+  const nip05 = formatNip05(profile?.nip05);
+  if (nip05) return nip05;
+
+  const displayName = profile?.display_name?.trim() || '';
+  const name = profile?.name?.trim() || '';
+
+  if (displayName && name && displayName.toLowerCase() !== name.toLowerCase()) {
+    return `@${name}`;
+  }
+  if (displayName || name) {
+    return shortNpub(pubkey);
+  }
+  return null;
+}
+
+export interface ContentSegment {
+  type: 'text' | 'mention';
+  text: string;
+  pubkey?: string;
+}
+
+const NOSTR_MENTION_REGEX = /nostr:(npub1[0-9a-z]+|nprofile1[0-9a-z]+)/gi;
+
+/**
+ * Split plain text so NIP-27 `nostr:npub1...` / `nostr:nprofile1...` mentions
+ * render cleanly as `@DisplayName` without any HTML injection.
+ */
+export function tokenizeNostrMentions(
+  content: string,
+  profiles: Map<string, StoredProfile>,
+): ContentSegment[] {
+  const segments: ContentSegment[] = [];
+  let lastIndex = 0;
+
+  NOSTR_MENTION_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NOSTR_MENTION_REGEX.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ type: 'text', text: content.slice(lastIndex, match.index) });
+    }
+
+    const bech32 = match[1];
+    let resolvedPubkey: string | null = null;
+    try {
+      const decoded = decode(bech32);
+      if (decoded.type === 'npub') {
+        resolvedPubkey = decoded.data.toLowerCase();
+      } else if (decoded.type === 'nprofile') {
+        resolvedPubkey = decoded.data.pubkey.toLowerCase();
+      }
+    } catch {
+      resolvedPubkey = null;
+    }
+
+    if (resolvedPubkey) {
+      const prof = profiles.get(resolvedPubkey);
+      segments.push({
+        type: 'mention',
+        text: `@${displayAuthorName(resolvedPubkey, prof)}`,
+        pubkey: resolvedPubkey,
+      });
+    } else {
+      segments.push({ type: 'text', text: match[0] });
+    }
+
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < content.length) {
+    segments.push({ type: 'text', text: content.slice(lastIndex) });
+  }
+
+  return segments.length > 0 ? segments : [{ type: 'text', text: content }];
 }
 
 /**

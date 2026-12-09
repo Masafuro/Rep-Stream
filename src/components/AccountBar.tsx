@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { DEFAULT_RELAYS } from '../config/relays';
-import { displayAuthorName, pubkeyColor, shortHex } from '../utils/format';
+import {
+  displayAuthorHandle,
+  displayAuthorName,
+  formatNip05,
+  pubkeyColor,
+  shortNpub,
+} from '../utils/format';
 
 interface AccountBarProps {
   onOpenLogin: () => void;
@@ -43,9 +49,11 @@ export const AccountBar: React.FC<AccountBarProps> = ({ onOpenLogin, onLoggedOut
   }
 
   const label = displayAuthorName(session.pubkey, profile ?? undefined);
+  const formattedNip05 = formatNip05(profile?.nip05);
+  const subHandle = displayAuthorHandle(session.pubkey, profile ?? undefined);
   const initial = Array.from(label)[0]?.toUpperCase() || 'N';
   const avatarBg = pubkeyColor(session.pubkey);
-  const shortNpub = `${session.npub.slice(0, 12)}…${session.npub.slice(-6)}`;
+  const shortNpubText = `${session.npub.slice(0, 12)}…${session.npub.slice(-6)}`;
   const effectiveRelays =
     writeRelays.length > 0 ? writeRelays : DEFAULT_RELAYS.map((r) => r.url);
 
@@ -109,7 +117,11 @@ export const AccountBar: React.FC<AccountBarProps> = ({ onOpenLogin, onLoggedOut
             )}
             <div className="account-identity">
               <div className="account-display-name">{label}</div>
-              {profile?.nip05 && <div className="account-nip05">{profile.nip05}</div>}
+              {formattedNip05 ? (
+                <div className="account-nip05">{formattedNip05}</div>
+              ) : subHandle && subHandle.startsWith('@') ? (
+                <div className="account-meta-sub">{subHandle}</div>
+              ) : null}
               <div className="account-npub-row">
                 <button
                   type="button"
@@ -117,7 +129,7 @@ export const AccountBar: React.FC<AccountBarProps> = ({ onOpenLogin, onLoggedOut
                   onClick={() => void handleCopyNpub()}
                   title="npub をコピー"
                 >
-                  {copied ? 'コピーしました' : shortNpub}
+                  {copied ? 'コピーしました' : shortNpubText}
                 </button>
                 <span className="account-method-badge">
                   {session.method === 'nip07' ? 'NIP-07' : 'NIP-46'}
@@ -139,7 +151,7 @@ export const AccountBar: React.FC<AccountBarProps> = ({ onOpenLogin, onLoggedOut
               </div>
             ) : (
               <div className="account-section-muted">
-                過去14日の戦線データにまだ登場していません（{shortHex(session.pubkey, 6, 4)}）
+                過去14日の戦線データにまだ登場していません（{shortNpub(session.pubkey)}）
               </div>
             )}
           </div>

@@ -2,11 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape, { type Core as CyCore } from 'cytoscape';
 import type { FrontSummary, StoredEdge, StoredEvent, StoredProfile } from '../core/types';
 import {
+  displayAuthorHandle,
   displayAuthorName,
   formatDateTime,
   njumpEventUrl,
   pubkeyColor,
   shortHex,
+  tokenizeNostrMentions,
 } from '../utils/format';
 
 interface ThreadReaderProps {
@@ -362,9 +364,11 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
         ) : null}
         {orderedItems.map(({ event, depth, parentId, edgeType }) => {
           const prof = profiles.get(event.pubkey);
+          const handle = displayAuthorHandle(event.pubkey, prof);
           const parentEv = parentId ? eventById.get(parentId) : undefined;
           const urls = Array.from(new Set(event.content.match(URL_EXTRACT_REGEX) ?? []));
           const isSelected = selectedEventId === event.id;
+          const bodySegments = tokenizeNostrMentions(event.content, profiles);
 
           return (
             <article
@@ -381,6 +385,7 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
                 <span className="reader-author">
                   {displayAuthorName(event.pubkey, prof)}
                 </span>
+                {handle && <span className="reader-author-handle">{handle}</span>}
                 <span className="reader-time">{formatDateTime(event.created_at)}</span>
                 <a
                   href={njumpEventUrl(event.id)}
@@ -416,7 +421,17 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
                 </div>
               )}
 
-              <div className="reader-body">{event.content}</div>
+              <div className="reader-body">
+                {bodySegments.map((seg, idx) =>
+                  seg.type === 'mention' ? (
+                    <span key={idx} className="nostr-mention">
+                      {seg.text}
+                    </span>
+                  ) : (
+                    <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                  ),
+                )}
+              </div>
 
               {urls.length > 0 && (
                 <div className="reader-links">

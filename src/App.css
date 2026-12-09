@@ -1070,6 +1070,20 @@ body,
   color: var(--text-muted);
 }
 
+.reader-author-handle {
+  font-size: 12px;
+  color: var(--text-muted);
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nostr-mention {
+  color: var(--link);
+  font-weight: 500;
+}
+
 /* Responsive */
 @media (max-width: 820px) {
   .serp-search-row {
