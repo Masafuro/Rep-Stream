@@ -309,4 +309,49 @@ describe('SqliteEventRepository (M1.1)', () => {
     expect(summary.recent1h.machineDropped).toBe(18);
     expect(summary.recent1h.isolatedCount).toBe(68);
   });
+
+  it('maintains FTS5 trigram index on insert and 14-day prune, handles 1-2 char & special-char queries safely', () => {
+    const repo = createRepo();
+    const now = 1_760_000_000;
+    const day = 86400;
+
+    const eRecent = hex('f101');
+    const eShortJp = hex('f102');
+    const eOld = hex('f103');
+    const au = hex('a001');
+
+    repo.upsertNormalizedBatch(
+      [
+        makeEvent(eRecent, au, now - 60, 'Nostr クライアントの設計について "引用" と *記号* を議論'),
+        makeEvent(eShortJp, au, now - 120, '冬は温泉に行きたいですね #travel'),
+        makeEvent(eOld, au, now - 16 * day, 'クライアントの古い期限切れ投稿'),
+      ],
+      [],
+      [{ key: `${eShortJp}:travel`, event_id: eShortJp, tag: 'travel', created_at: now - 120 }],
+      [],
+    );
+
+    // 3+ char Japanese term via FTS5 trigram
+    expect(repo.searchEventIdsByTerms(['クライアント'], now - 30 * day)).toEqual([eRecent, eOld]);
+    // 1-2 char fallback via LIKE
+    expect(repo.searchEventIdsByTerms(['温泉'], now - 30 * day)).toEqual([eShortJp]);
+    // Hashtag indexed search
+    expect(repo.searchEventIdsByTerms(['#travel'], now - 30 * day)).toEqual([eShortJp]);
+    // Quotes / FTS operators / wildcards must never throw syntax errors
+    expect(() =>
+      repo.searchEventIdsByTerms(['"引用"', 'AND * OR :', '100%_test'], now - 30 * day),
+    ).not.toThrow();
+
+    // After 14-day prune, expired row must also be gone from events_fts
+    const pruned = repo.pruneExpired(now, DEFAULT_RETENTION_DAYS);
+    expect(pruned.prunedEvents).toBe(1);
+    expect(repo.searchEventIdsByTerms(['クライアント'], 0)).toEqual([eRecent]);
+
+    const ftsRemaining = (
+      repo._getRawDbForTest().prepare('SELECT COUNT(*) AS cnt FROM events_fts').get() as {
+        cnt: number;
+      }
+    ).cnt;
+    expect(ftsRemaining).toBe(2);
+  });
 });

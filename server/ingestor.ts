@@ -24,6 +24,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const FLUSH_INTERVAL_MS = 500;
 const FLUSH_BATCH_THRESHOLD = 500;
 const PRUNE_INTERVAL_MS = 3600 * 1000;
+const WATCHDOG_INTERVAL_MS = 60_000;
+const SILENT_TIMEOUT_GLOBAL_MS = 5 * 60_000;
+const SILENT_TIMEOUT_JP_MS = 15 * 60_000;
 const MAX_KNOWN_AUTHORS = 250_000;
 
 export interface ServerIngestorStatus {
@@ -63,6 +66,7 @@ export class ServerIngestor {
   private pendingStats: StatDelta[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
   private running = false;
   private bootstrapping = false;
@@ -159,12 +163,21 @@ export class ServerIngestor {
     void Promise.all(enabledRelays.map((cfg) => this.bootstrapAndSubscribe(cfg))).finally(() => {
       this.bootstrapping = false;
     });
+
+    // 5. Watchdog to recycle half-open / silently stalled relay connections
+    this.watchdogTimer = setInterval(() => {
+      this.checkSilentRelays();
+    }, WATCHDOG_INTERVAL_MS);
   }
 
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
 
+    if (this.watchdogTimer !== null) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     if (this.pruneTimer !== null) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
@@ -446,6 +459,25 @@ export class ServerIngestor {
         } catch (err) {
           console.error('[ingestor] Failed to persist relay cursor:', err);
         }
+      }
+    }
+  }
+
+  private checkSilentRelays(): void {
+    if (!this.running || this.bootstrapping) return;
+    const nowMs = Date.now();
+    for (const cfg of this.configs) {
+      if (!cfg.enabled) continue;
+      const client = this.clients.get(cfg.url);
+      if (!client) continue;
+      const status = client.getStatus();
+      if (status.state !== 'open' || status.lastMessageAt === null) continue;
+      const limitMs = cfg.region === 'jp' ? SILENT_TIMEOUT_JP_MS : SILENT_TIMEOUT_GLOBAL_MS;
+      if (nowMs - status.lastMessageAt > limitMs) {
+        console.warn(
+          `[watchdog] Relay ${cfg.label} silent for ${Math.round((nowMs - status.lastMessageAt) / 1000)}s; reconnecting...`,
+        );
+        client.forceReconnect();
       }
     }
   }

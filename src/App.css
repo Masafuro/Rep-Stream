@@ -508,8 +508,29 @@ body,
   color: var(--text-muted);
 }
 
-.reader-ext {
+.reader-post-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.reader-action-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 11.5px;
+  font-family: inherit;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.reader-action-btn:hover {
+  color: var(--link);
+  text-decoration: underline;
+}
+
+.reader-ext {
   font-size: 11.5px;
   color: var(--text-muted);
   text-decoration: none;
@@ -636,7 +657,7 @@ body,
 /* Toast */
 .minimal-toast {
   position: fixed;
-  bottom: 18px;
+  bottom: 68px;
   right: 18px;
   padding: 8px 14px;
   background: var(--text);
@@ -644,6 +665,14 @@ body,
   border-radius: 3px;
   font-size: 12.5px;
   z-index: 50;
+}
+
+.app-root.has-post-dock {
+  padding-bottom: 64px;
+}
+
+.app-root.has-post-dock .home-page {
+  min-height: calc(100vh - 64px);
 }
 
 /* =========================================================
@@ -1082,6 +1111,126 @@ body,
 .nostr-mention {
   color: var(--link);
   font-weight: 500;
+}
+
+/* =========================================================
+   Fixed Bottom Post Dock (M3.2)
+   ========================================================= */
+.classic-btn-xs {
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+
+.post-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border);
+  z-index: 35;
+  box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.05);
+}
+
+.post-dock.expanded {
+  box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.12);
+}
+
+.post-dock-inner {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 8px 16px;
+}
+
+.post-dock-logged-out {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+}
+
+.post-dock-hint {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.post-dock-context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-light);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.post-dock-context-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.post-dock-clear {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.post-dock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.post-dock-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.post-dock-compact-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13.5px;
+}
+
+.post-dock-textarea {
+  width: 100%;
+  min-height: 76px;
+  max-height: 220px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.post-dock-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.post-dock-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.post-dock-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.post-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* Responsive */

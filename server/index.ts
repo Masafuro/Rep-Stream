@@ -307,7 +307,7 @@ export function createApp(options: {
     ]);
 
     if (foundEvents > 0) {
-      scorer.recompute();
+      void scorer.scheduleCompute('short');
     } else if (foundProfiles > 0) {
       scorer.refreshProfiles();
     }
@@ -417,7 +417,7 @@ async function main() {
     retentionDays: config.retentionDays,
     isolatedRingSize: config.isolatedRingSize,
   });
-  const scorer = new ServerScorer({ repo });
+  const scorer = new ServerScorer({ repo, dbPath: config.dbPath });
   const backfiller = new ServerBackfiller({ repo, ingestor, scorer });
 
   const app = createApp({ config, repo, ingestor, scorer, backfiller, startedAtSec });

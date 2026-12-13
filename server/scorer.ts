@@ -1,8 +1,12 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { extractFronts } from '../src/core/fronts';
-import { computeAuthorMetrics } from '../src/core/pagerank';
-import { extractTrendingTerms } from '../src/core/search';
+import { computeAuthorMetricsFromAggregates } from '../src/core/pagerank';
+import { parseSearchTerms } from '../src/core/search';
 import {
   DEFAULT_MATH_PARAMS,
+  WINDOW_SECONDS,
   type AuthorMetrics,
   type FrontSummary,
   type MathParams,
@@ -15,12 +19,20 @@ import {
   type TrendingTerm,
 } from '../src/core/types';
 import type { AuthorSortKey, EventRepository } from './db/repository';
+import {
+  computeScorerSnapshot,
+  hydrateFrontSnippets,
+  PRESET_LIMIT,
+  resolveDefaultParams,
+  type ComputedSnapshot,
+} from './scorerCompute';
 
-const PRESET_WINDOWS: TimeWindow[] = ['24h', '72h', '7d', '14d', 'all'];
-const PRESET_REGIONS: RegionFilter[] = ['all', 'jp', 'global'];
-const PRESET_LIMIT = 50;
+export { resolveDefaultParams };
+
 const QUERY_CACHE_TTL_MS = 15_000;
 const QUERY_CACHE_MAX_ENTRIES = 100;
+const SHORT_INTERVAL_MS = 150_000; // 2.5 minutes for 24h/72h
+const FULL_INTERVAL_MS = 600_000; // 10 minutes for 14d PageRank + 7d/14d
 
 export interface FrontQueryOptions {
   window: TimeWindow;
@@ -58,6 +70,8 @@ export interface FrontDetailResponse {
 export interface ScorerStatus {
   computedAt: number | null;
   lastComputeMs: number;
+  lastScope: 'short' | 'full' | null;
+  workerEnabled: boolean;
   cachedEvents: number;
   cachedEdges: number;
   cachedAuthors: number;
@@ -69,63 +83,93 @@ interface CachedQueryEntry {
   value: FrontQueryResponse;
 }
 
-export function resolveDefaultParams(region: RegionFilter): MathParams {
-  return {
-    ...DEFAULT_MATH_PARAMS,
-    sub_threshold: region === 'jp' ? 18 : DEFAULT_MATH_PARAMS.sub_threshold,
-  };
+function resolveWorkerScriptPath(): string | null {
+  try {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidate = path.join(currentDir, 'scorerWorker.js');
+    return candidate;
+  } catch {
+    return null;
+  }
 }
 
 export class ServerScorer {
   private readonly repo: EventRepository;
-  private readonly recomputeIntervalMs: number;
+  private readonly dbPath: string | null;
+  private readonly shortIntervalMs: number;
+  private readonly fullIntervalMs: number;
 
-  private events: StoredEvent[] = [];
-  private edges: StoredEdge[] = [];
-  private hashtagsByEvent = new Map<string, string[]>();
-  private profilesByPubkey = new Map<string, StoredProfile>();
   private authorMetrics = new Map<string, AuthorMetrics>();
-
+  private totalEvents = 0;
+  private totalEdges = 0;
   private earliestTs: number | null = null;
   private latestTs: number | null = null;
   private computedAt: number | null = null;
   private lastComputeMs = 0;
+  private lastScope: 'short' | 'full' | null = null;
+  private workerEnabled = false;
 
   private presetCache = new Map<string, FrontSummary[]>();
-  private presetTrending = new Map<string, TrendingTerm[]>();
   private frontById = new Map<string, FrontSummary>();
   private eventIdToFrontId = new Map<string, string>();
   private queryCache = new Map<string, CachedQueryEntry>();
 
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private shortTimer: ReturnType<typeof setInterval> | null = null;
+  private fullTimer: ReturnType<typeof setInterval> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeWorker: Worker | null = null;
+  private computing = false;
+  private stopped = false;
 
-  constructor(options: { repo: EventRepository; recomputeIntervalMs?: number }) {
+  constructor(options: {
+    repo: EventRepository;
+    dbPath?: string;
+    shortIntervalMs?: number;
+    fullIntervalMs?: number;
+  }) {
     this.repo = options.repo;
-    this.recomputeIntervalMs = options.recomputeIntervalMs ?? 120_000;
+    this.dbPath = options.dbPath && options.dbPath !== ':memory:' ? options.dbPath : null;
+    this.shortIntervalMs = options.shortIntervalMs ?? SHORT_INTERVAL_MS;
+    this.fullIntervalMs = options.fullIntervalMs ?? FULL_INTERVAL_MS;
   }
 
   start(): void {
-    if (this.timer !== null) return;
-    // Run an initial pass immediately for already-persisted SQLite data, then again shortly after bootstrap
-    this.recompute();
+    if (this.shortTimer !== null) return;
+    this.stopped = false;
+
+    // Warm immediately for already-persisted data, then refresh once after relay bootstrap
+    void this.scheduleCompute('full');
     this.initialTimer = setTimeout(() => {
       this.initialTimer = null;
-      this.recompute();
-    }, 6_000);
-    this.timer = setInterval(() => {
-      this.recompute();
-    }, this.recomputeIntervalMs);
+      void this.scheduleCompute('full');
+    }, 8_000);
+
+    this.shortTimer = setInterval(() => {
+      void this.scheduleCompute('short');
+    }, this.shortIntervalMs);
+
+    this.fullTimer = setInterval(() => {
+      void this.scheduleCompute('full');
+    }, this.fullIntervalMs);
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.initialTimer !== null) {
       clearTimeout(this.initialTimer);
       this.initialTimer = null;
     }
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
+    if (this.shortTimer !== null) {
+      clearInterval(this.shortTimer);
+      this.shortTimer = null;
+    }
+    if (this.fullTimer !== null) {
+      clearInterval(this.fullTimer);
+      this.fullTimer = null;
+    }
+    if (this.activeWorker) {
+      void this.activeWorker.terminate();
+      this.activeWorker = null;
     }
   }
 
@@ -133,142 +177,149 @@ export class ServerScorer {
     return {
       computedAt: this.computedAt,
       lastComputeMs: this.lastComputeMs,
-      cachedEvents: this.events.length,
-      cachedEdges: this.edges.length,
+      lastScope: this.lastScope,
+      workerEnabled: this.workerEnabled,
+      cachedEvents: this.totalEvents,
+      cachedEdges: this.totalEdges,
       cachedAuthors: this.authorMetrics.size,
       cachedFronts: this.frontById.size,
     };
   }
 
-  /**
-   * Reload events/edges/hashtags/profiles from SQLite, recompute 14-day Author PageRank,
-   * persist author_metrics, and warm preset Model E front rankings.
-   */
-  recompute(): void {
-    const t0 = performance.now();
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    const events = this.repo.getAllEvents();
-    const edges = this.repo.getAllEdges();
-    const hashtags = this.repo.getAllHashtags();
-    const profiles = this.repo.getAllProfiles();
-
-    const eventById = new Map<string, StoredEvent>();
-    let minTs = Number.POSITIVE_INFINITY;
-    let maxTs = 0;
-    for (const ev of events) {
-      eventById.set(ev.id, ev);
-      if (ev.created_at < minTs) minTs = ev.created_at;
-      if (ev.created_at > maxTs) maxTs = ev.created_at;
-    }
-    const earliestTs = Number.isFinite(minTs) ? minTs : null;
-    const latestTs = maxTs > 0 ? maxTs : null;
-
-    const hashtagsByEvent = new Map<string, string[]>();
-    for (const h of hashtags) {
-      let arr = hashtagsByEvent.get(h.event_id);
-      if (!arr) {
-        arr = [];
-        hashtagsByEvent.set(h.event_id, arr);
-      }
-      arr.push(h.tag);
-    }
-
-    const profilesByPubkey = new Map<string, StoredProfile>();
-    for (const p of profiles) {
-      profilesByPubkey.set(p.pubkey, p);
-    }
-
-    const windowDays =
-      earliestTs !== null && latestTs !== null
-        ? Math.max(1, Math.min(14, Math.ceil((latestTs - earliestTs) / 86400)))
-        : 1;
-
-    const authorMetrics = computeAuthorMetrics(
-      events,
-      edges,
-      DEFAULT_MATH_PARAMS,
-      nowSec,
-      windowDays,
-    );
-
-    // Persist computed author_metrics to SQLite for /api/authors diagnostics
-    try {
-      this.repo.replaceAuthorMetrics(Array.from(authorMetrics.values()));
-    } catch (err) {
-      console.error('[scorer] Failed to persist author_metrics:', err);
-    }
-
-    const nextPresetCache = new Map<string, FrontSummary[]>();
-    const nextPresetTrending = new Map<string, TrendingTerm[]>();
-    const nextFrontById = new Map<string, FrontSummary>();
-    const nextEventToFront = new Map<string, string>();
-
-    const referenceTs = latestTs ?? nowSec;
-
-    for (const region of PRESET_REGIONS) {
-      const params = resolveDefaultParams(region);
-      for (const win of PRESET_WINDOWS) {
-        const fronts = extractFronts(events, edges, authorMetrics, {
-          window: win,
-          region,
-          model: 'E',
-          params,
-          limit: PRESET_LIMIT,
-          hashtagsByEvent,
-          profiles: profilesByPubkey,
-          referenceTs,
-        });
-        const key = `${region}:${win}`;
-        nextPresetCache.set(key, fronts);
-
-        if (win === '24h' || win === '72h' || win === '14d') {
-          const frontEventLists = fronts.slice(0, 40).map((f) =>
-            f.eventIds
-              .map((id) => eventById.get(id))
-              .filter((e): e is StoredEvent => Boolean(e)),
-          );
-          nextPresetTrending.set(key, extractTrendingTerms(frontEventLists, hashtagsByEvent, 8));
-        }
-
-        // Prefer wider-window front summaries for detail lookup
-        for (const f of fronts) {
-          if (!nextFrontById.has(f.id) || win === '14d' || win === 'all') {
-            nextFrontById.set(f.id, f);
-          }
-          for (const eid of f.eventIds) {
-            if (!nextEventToFront.has(eid) || win === '14d' || win === 'all') {
-              nextEventToFront.set(eid, f.id);
-            }
-          }
-        }
-      }
-    }
-
-    this.events = events;
-    this.edges = edges;
-    this.hashtagsByEvent = hashtagsByEvent;
-    this.profilesByPubkey = profilesByPubkey;
-    this.authorMetrics = authorMetrics;
-    this.earliestTs = earliestTs;
-    this.latestTs = latestTs;
-    this.presetCache = nextPresetCache;
-    this.presetTrending = nextPresetTrending;
-    this.frontById = nextFrontById;
-    this.eventIdToFrontId = nextEventToFront;
-    this.queryCache.clear();
-    this.computedAt = nowSec;
-    this.lastComputeMs = Math.round(performance.now() - t0);
+  /** Synchronous recompute (used directly by tests and inline fallback) */
+  recompute(scope: 'short' | 'full' = 'full'): void {
+    const snap = computeScorerSnapshot(this.repo, {
+      scope,
+      existingAuthorMetrics: this.authorMetrics,
+    });
+    this.applySnapshot(snap);
   }
 
-  /** Lightweight profile-only refresh after Backfiller inserts new kind:0 records */
-  refreshProfiles(): void {
-    const profiles = this.repo.getAllProfiles();
-    const map = new Map<string, StoredProfile>();
-    for (const p of profiles) {
-      map.set(p.pubkey, p);
+  /** Offload heavy snapshot recomputation to worker_threads when running from built JS + file DB */
+  async scheduleCompute(scope: 'short' | 'full'): Promise<void> {
+    if (this.stopped || this.computing) return;
+    this.computing = true;
+
+    try {
+      const workerScript = this.dbPath ? resolveWorkerScriptPath() : null;
+      if (this.dbPath && workerScript) {
+        try {
+          const snap = await this.runInWorker(workerScript, this.dbPath, scope);
+          this.workerEnabled = true;
+          if (!this.stopped) {
+            this.applySnapshot(snap);
+          }
+          return;
+        } catch (err) {
+          // Graceful fallback to inline lightweight compute (e.g. during tsx dev or unit tests)
+          this.workerEnabled = false;
+          if (process.env.NODE_ENV === 'production') {
+            console.warn('[scorer] Worker thread failed, falling back to inline compute:', err);
+          }
+        }
+      }
+
+      if (!this.stopped) {
+        this.recompute(scope);
+      }
+    } finally {
+      this.computing = false;
     }
-    this.profilesByPubkey = map;
+  }
+
+  private runInWorker(
+    workerScript: string,
+    dbPath: string,
+    scope: 'short' | 'full',
+  ): Promise<ComputedSnapshot> {
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(workerScript, {
+        workerData: {
+          dbPath,
+          scope,
+          existingAuthorMetrics:
+            scope === 'short' ? Array.from(this.authorMetrics.values()) : undefined,
+        },
+      });
+      this.activeWorker = worker;
+      let settled = false;
+
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (this.activeWorker === worker) {
+          this.activeWorker = null;
+        }
+        fn();
+      };
+
+      worker.once('message', (msg: { ok: true; snapshot: ComputedSnapshot } | { ok: false; error: string }) => {
+        finish(() => {
+          if (msg.ok) resolve(msg.snapshot);
+          else reject(new Error(msg.error));
+        });
+      });
+
+      worker.once('error', (err) => {
+        finish(() => reject(err));
+      });
+
+      worker.once('exit', (code) => {
+        if (!settled && code !== 0) {
+          finish(() => reject(new Error(`Scorer worker exited with code ${code}`)));
+        }
+      });
+    });
+  }
+
+  private applySnapshot(snap: ComputedSnapshot): void {
+    if (snap.authorMetrics) {
+      const nextAuthors = new Map<string, AuthorMetrics>();
+      for (const m of snap.authorMetrics) {
+        nextAuthors.set(m.pubkey, m);
+      }
+      this.authorMetrics = nextAuthors;
+      try {
+        this.repo.replaceAuthorMetrics(snap.authorMetrics);
+      } catch (err) {
+        console.error('[scorer] Failed to persist author_metrics:', err);
+      }
+    }
+
+    for (const [key, list] of Object.entries(snap.presets)) {
+      this.presetCache.set(key, list);
+    }
+
+    // Rebuild lightweight frontId -> FrontSummary lookup from active presets
+    const nextFrontById = new Map<string, FrontSummary>();
+    const nextEventToFront = new Map<string, string>();
+    const orderedKeys = Array.from(this.presetCache.keys()).sort((a, b) => {
+      const weight = (k: string) => (k.endsWith(':all') || k.endsWith(':14d') ? 1 : 0);
+      return weight(a) - weight(b);
+    });
+    for (const key of orderedKeys) {
+      const fronts = this.presetCache.get(key) ?? [];
+      for (const f of fronts) {
+        nextFrontById.set(f.id, f);
+        for (const eid of f.eventIds) {
+          nextEventToFront.set(eid, f.id);
+        }
+      }
+    }
+
+    this.frontById = nextFrontById;
+    this.eventIdToFrontId = nextEventToFront;
+    this.totalEvents = snap.totalEvents;
+    this.totalEdges = snap.totalEdges;
+    this.earliestTs = snap.earliestTs;
+    this.latestTs = snap.latestTs;
+    this.computedAt = snap.computedAt;
+    this.lastComputeMs = snap.computeMs;
+    this.lastScope = snap.scope;
+    this.queryCache.clear();
+  }
+
+  refreshProfiles(): void {
     this.queryCache.clear();
   }
 
@@ -300,17 +351,13 @@ export class ServerScorer {
       this.presetCache.has(presetKey)
     ) {
       const fronts = (this.presetCache.get(presetKey) ?? []).slice(0, safeLimit);
-      const trendingTerms =
-        this.presetTrending.get(presetKey) ??
-        this.presetTrending.get(`${options.region}:24h`) ??
-        [];
       return {
         fronts,
         profiles: this.collectProfilesForFronts(fronts),
-        trendingTerms,
+        trendingTerms: [],
         stats: {
-          totalEvents: this.events.length,
-          totalEdges: this.edges.length,
+          totalEvents: this.totalEvents,
+          totalEdges: this.totalEdges,
           totalAuthors: this.authorMetrics.size,
           earliestTs: this.earliestTs,
           latestTs: this.latestTs,
@@ -320,7 +367,7 @@ export class ServerScorer {
       };
     }
 
-    // Secondary short-TTL query cache
+    // Secondary short-TTL cache
     const cacheKey = JSON.stringify({
       w: options.window,
       r: options.region,
@@ -335,48 +382,102 @@ export class ServerScorer {
       return cached.value;
     }
 
+    const referenceTs = this.latestTs ?? nowSec;
+    const windowSec = WINDOW_SECONDS[options.window];
+    const minTs = windowSec !== null ? Math.max(0, referenceTs - windowSec) : 0;
+
     let metricsMap = this.authorMetrics;
     if (
       options.params.beta !== DEFAULT_MATH_PARAMS.beta ||
       options.params.bot_damp !== DEFAULT_MATH_PARAMS.bot_damp
     ) {
+      const agg = this.repo.getAuthorPairAggregates();
       const windowDays =
-        this.earliestTs !== null && this.latestTs !== null
-          ? Math.max(1, Math.min(14, Math.ceil((this.latestTs - this.earliestTs) / 86400)))
+        agg.earliestTs !== null && agg.latestTs !== null
+          ? Math.max(1, Math.min(14, Math.ceil((agg.latestTs - agg.earliestTs) / 86400)))
           : 1;
-      metricsMap = computeAuthorMetrics(
-        this.events,
-        this.edges,
+      metricsMap = computeAuthorMetricsFromAggregates(
+        { pairs: agg.pairs, postCountByAuthor: agg.postCountByAuthor },
         options.params,
         nowSec,
         windowDays,
       );
     }
 
-    const fronts = extractFronts(this.events, this.edges, metricsMap, {
-      window: options.window,
-      region: options.region,
-      model: options.model,
-      params: options.params,
-      limit: safeLimit,
-      query: trimmedQuery,
-      hashtagsByEvent: this.hashtagsByEvent,
-      profiles: this.profilesByPubkey,
-      referenceTs: this.latestTs ?? nowSec,
-    });
+    let fronts: FrontSummary[];
 
-    const trendingTerms =
-      this.presetTrending.get(presetKey) ??
-      this.presetTrending.get(`${options.region}:24h`) ??
-      [];
+    if (trimmedQuery.length > 0) {
+      // Scalable FTS5 search path: find matching event IDs in SQLite in milliseconds,
+      // expand 2 hops to recover complete threads, then score only that tiny subgraph.
+      const terms = parseSearchTerms(trimmedQuery);
+      const seedIds = this.repo.searchEventIdsByTerms(terms, minTs, 600);
+      if (seedIds.length === 0) {
+        fronts = [];
+      } else {
+        const hop1Edges = this.repo.getEdgesTouchingEventIds(seedIds);
+        const idSet = new Set<string>(seedIds);
+        for (const e of hop1Edges) {
+          idSet.add(e.src_event_id);
+          idSet.add(e.dst_event_id);
+        }
+        const hop2Edges = this.repo.getEdgesTouchingEventIds(Array.from(idSet));
+        for (const e of hop2Edges) {
+          idSet.add(e.src_event_id);
+          idSet.add(e.dst_event_id);
+        }
+
+        const subEvents = this.repo.getEventsByIds(Array.from(idSet));
+        const subHashtags = this.repo.getHashtagsForEventIds(Array.from(idSet));
+        const hashtagsByEvent = new Map<string, string[]>();
+        for (const h of subHashtags) {
+          let arr = hashtagsByEvent.get(h.event_id);
+          if (!arr) {
+            arr = [];
+            hashtagsByEvent.set(h.event_id, arr);
+          }
+          arr.push(h.tag);
+        }
+
+        const authorPks = Array.from(new Set(subEvents.map((e) => e.pubkey)));
+        const profMap = new Map<string, StoredProfile>();
+        for (const p of this.repo.getProfilesByPubkeys(authorPks)) {
+          profMap.set(p.pubkey, p);
+        }
+
+        fronts = extractFronts(subEvents, hop2Edges, metricsMap, {
+          window: options.window,
+          region: options.region,
+          model: options.model,
+          params: options.params,
+          limit: safeLimit,
+          query: trimmedQuery,
+          hashtagsByEvent,
+          profiles: profMap,
+          referenceTs,
+        });
+      }
+    } else {
+      // Custom window/model/params without search query: load lightweight window slice only
+      const lightEvents = this.repo.getLightweightEventsSince(minTs);
+      const lightEdges = this.repo.getEdgesSince(minTs);
+      fronts = extractFronts(lightEvents, lightEdges, metricsMap, {
+        window: options.window,
+        region: options.region,
+        model: options.model,
+        params: options.params,
+        limit: safeLimit,
+        referenceTs,
+      });
+      hydrateFrontSnippets(this.repo, fronts);
+    }
 
     const response: FrontQueryResponse = {
       fronts,
       profiles: this.collectProfilesForFronts(fronts),
-      trendingTerms,
+      trendingTerms: [],
       stats: {
-        totalEvents: this.events.length,
-        totalEdges: this.edges.length,
+        totalEvents: this.totalEvents,
+        totalEdges: this.totalEdges,
         totalAuthors: metricsMap.size,
         earliestTs: this.earliestTs,
         latestTs: this.latestTs,
@@ -408,7 +509,6 @@ export class ServerScorer {
 
     const seedIds = front ? [...front.eventIds] : [normalizedId];
 
-    // Query live SQLite directly so newly backfilled parents appear immediately without waiting for full recompute
     const matchedEdges = this.repo.getEdgesTouchingEventIds(seedIds);
     const idSet = new Set<string>(seedIds);
     for (const e of matchedEdges) {
@@ -465,7 +565,6 @@ export class ServerScorer {
     return this.repo.getTopAuthors(sort, limit);
   }
 
-  /** Collect missing parent IDs and author pubkeys from top fronts for polite background backfilling */
   getTopBackfillCandidates(): { missingEventIds: string[]; pubkeys: string[] } {
     const missing = new Set<string>();
     const pubkeys = new Set<string>();
@@ -490,14 +589,15 @@ export class ServerScorer {
   }
 
   private collectProfilesForFronts(fronts: FrontSummary[]): Record<string, StoredProfile> {
-    const out: Record<string, StoredProfile> = {};
+    const pubkeys = new Set<string>();
     for (const f of fronts) {
       for (const pk of f.authorPubkeys.slice(0, 6)) {
-        if (!out[pk]) {
-          const prof = this.profilesByPubkey.get(pk);
-          if (prof) out[pk] = prof;
-        }
+        pubkeys.add(pk);
       }
+    }
+    const out: Record<string, StoredProfile> = {};
+    for (const p of this.repo.getProfilesByPubkeys(Array.from(pubkeys))) {
+      out[p.pubkey] = p;
     }
     return out;
   }

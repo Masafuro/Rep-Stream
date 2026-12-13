@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape, { type Core as CyCore } from 'cytoscape';
 import type { FrontSummary, StoredEdge, StoredEvent, StoredProfile } from '../core/types';
+import type { ComposeTarget } from '../nostr/publisher';
 import {
   displayAuthorHandle,
   displayAuthorName,
@@ -15,12 +16,14 @@ interface ThreadReaderProps {
   front: FrontSummary;
   profiles: Map<string, StoredProfile>;
   theme: 'light' | 'dark';
+  optimisticUpdates?: Array<{ event: StoredEvent; edges: StoredEdge[] }>;
   onLoadThread: (
     eventIds: string[],
     reloadFromDb?: boolean,
   ) => Promise<{ events: StoredEvent[]; edges: StoredEdge[] }>;
   onBack: () => void;
   onBackfillFront: (eventIds: string[], pubkeys: string[]) => Promise<number>;
+  onComposeTarget: (target: ComposeTarget) => void;
 }
 
 interface TreeItem {
@@ -36,12 +39,14 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
   front,
   profiles,
   theme,
+  optimisticUpdates = [],
   onLoadThread,
   onBack,
   onBackfillFront,
+  onComposeTarget,
 }) => {
-  const [events, setEvents] = useState<StoredEvent[]>([]);
-  const [edges, setEdges] = useState<StoredEdge[]>([]);
+  const [loadedEvents, setLoadedEvents] = useState<StoredEvent[]>([]);
+  const [loadedEdges, setLoadedEdges] = useState<StoredEdge[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
@@ -67,8 +72,8 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
       try {
         const res = await loadThreadRef.current(front.eventIds, reloadNonce > 0);
         if (!cancelled) {
-          setEvents(res.events);
-          setEdges(res.edges);
+          setLoadedEvents(res.events);
+          setLoadedEdges(res.edges);
         }
       } catch (err) {
         if (!cancelled) {
@@ -86,11 +91,58 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
     };
   }, [eventIdsKey, reloadNonce]);
 
+  // Merge newly published local events/edges that touch this thread immediately
+  const { events, edges } = useMemo(() => {
+    const evMap = new Map<string, StoredEvent>();
+    for (const ev of loadedEvents) evMap.set(ev.id, ev);
+    const edgeMap = new Map<string, StoredEdge>();
+    for (const ed of loadedEdges) edgeMap.set(ed.key, ed);
+
+    if (optimisticUpdates.length > 0) {
+      const knownIds = new Set<string>([...front.eventIds, ...evMap.keys()]);
+      for (const item of optimisticUpdates) {
+        const touchesThread = item.edges.some(
+          (ed) => knownIds.has(ed.dst_event_id) || knownIds.has(ed.src_event_id),
+        );
+        if (touchesThread) {
+          evMap.set(item.event.id, item.event);
+          knownIds.add(item.event.id);
+          for (const ed of item.edges) {
+            edgeMap.set(ed.key, ed);
+          }
+        }
+      }
+    }
+
+    const mergedEvents = Array.from(evMap.values()).sort((a, b) => a.created_at - b.created_at);
+    return { events: mergedEvents, edges: Array.from(edgeMap.values()) };
+  }, [loadedEvents, loadedEdges, optimisticUpdates, front.eventIds]);
+
   const eventById = useMemo(() => {
     const map = new Map<string, StoredEvent>();
     for (const ev of events) map.set(ev.id, ev);
     return map;
   }, [events]);
+
+  const resolveThreadRoot = (event: StoredEvent): { rootEventId?: string; rootPubkey?: string } => {
+    const rootEdge = edges.find((ed) => ed.src_event_id === event.id && ed.edge_type === 'root');
+    if (rootEdge) {
+      const rootEv = eventById.get(rootEdge.dst_event_id);
+      return {
+        rootEventId: rootEdge.dst_event_id,
+        rootPubkey: rootEv?.pubkey ?? rootEdge.dst_pubkey ?? undefined,
+      };
+    }
+    const parentEdge = edges.find((ed) => ed.src_event_id === event.id && ed.edge_type === 'reply');
+    if (parentEdge) {
+      const parentEv = eventById.get(parentEdge.dst_event_id);
+      return {
+        rootEventId: parentEdge.dst_event_id,
+        rootPubkey: parentEv?.pubkey ?? parentEdge.dst_pubkey ?? undefined,
+      };
+    }
+    return { rootEventId: event.id, rootPubkey: event.pubkey };
+  };
 
   const missingIds = useMemo(() => {
     const missing = new Set<string>();
@@ -387,15 +439,45 @@ export const ThreadReader: React.FC<ThreadReaderProps> = ({
                 </span>
                 {handle && <span className="reader-author-handle">{handle}</span>}
                 <span className="reader-time">{formatDateTime(event.created_at)}</span>
-                <a
-                  href={njumpEventUrl(event.id)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="reader-ext"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  原文 ↗
-                </a>
+                <span className="reader-post-actions">
+                  <button
+                    type="button"
+                    className="reader-action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rootInfo = resolveThreadRoot(event);
+                      onComposeTarget({
+                        mode: 'reply',
+                        event,
+                        ...rootInfo,
+                      });
+                    }}
+                  >
+                    返信
+                  </button>
+                  <button
+                    type="button"
+                    className="reader-action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onComposeTarget({
+                        mode: 'quote',
+                        event,
+                      });
+                    }}
+                  >
+                    引用
+                  </button>
+                  <a
+                    href={njumpEventUrl(event.id)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="reader-ext"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    原文 ↗
+                  </a>
+                </span>
               </div>
 
               {parentId && (

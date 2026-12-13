@@ -162,7 +162,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess, onCancel }) => 
         <div className="login-brand">
           <RepStreamLogo size="sm" onClick={onCancel} />
           <h1 className="login-title">Nostr アカウントでログイン</h1>
-          <p className="login-subtitle">喋れ！ポストしろ！ ── 外部署名アプリで安全に接続</p>
+          <p className="login-subtitle">外部署名アプリで安全に接続</p>
         </div>
 
         <div className="login-card">

@@ -232,8 +232,11 @@ export function extractFronts(
     list.push(edge);
   }
 
-  // Compute Model B (raw circular Post x Author PR) once across window graph
-  const rawCircularPR = computeRawCircularPostPR(windowEvents, windowEdges);
+  // Compute Model B (raw circular Post x Author PR) lazily ONLY when Model B is requested
+  const rawCircularPR =
+    options.model === 'B'
+      ? computeRawCircularPostPR(windowEvents, windowEdges)
+      : new Map<string, number>();
 
   const { params } = options;
   const searchTerms = parseSearchTerms(options.query ?? '');
@@ -317,7 +320,7 @@ export function extractFronts(
     // 1. M_ref(F) = sum_{(u->v), u!=v} ln(1 + e_uv + beta * q_uv) * Rep(u)
     let mRef = 0;
     for (const { u, e, q } of directedPairCounts.values()) {
-      const repU = authorMetrics.get(u)?.rep_score ?? 0.22;
+      const repU = authorMetrics.get(u)?.rep_score ?? 0;
       mRef += Math.log(1 + e + params.beta * q) * repU;
     }
 
@@ -469,8 +472,10 @@ export function extractFronts(
       eventIds: evList.map((e) => e.id),
       authorPubkeys,
       topEventId: topEvent.id,
-      snippet: cleanFlat(topEvent.content, 140),
-      secondarySnippet: secondaryEvent ? cleanFlat(secondaryEvent.content, 200) : undefined,
+      secondaryEventId: secondaryEvent?.id,
+      snippet: topEvent.content ? cleanFlat(topEvent.content, 140) : '',
+      secondarySnippet:
+        secondaryEvent && secondaryEvent.content ? cleanFlat(secondaryEvent.content, 200) : undefined,
       matchedSnippet: searchMatch.matchedSnippet,
       matchedPostCount: searchMatch.matchedPostCount || undefined,
       latestTs,

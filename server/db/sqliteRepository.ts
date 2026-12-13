@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import type { AuthorPairAggregate } from '../../src/core/pagerank';
 import type {
   AuthorMetrics,
   IngestStatBucket,
@@ -107,6 +108,12 @@ CREATE TABLE IF NOT EXISTS missing_cache (
   checked_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_missing_checked ON missing_cache(checked_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+  id UNINDEXED,
+  content,
+  tokenize='trigram'
+);
 `;
 
 interface ExistingEventRow {
@@ -177,13 +184,23 @@ function chunkArray<T>(items: T[], size = 400): T[][] {
   return out;
 }
 
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function escapeFtsPhrase(term: string): string {
+  return `"${term.replace(/"/g, '""')}"`;
+}
+
 export class SqliteEventRepository implements EventRepository {
   private readonly db: Database.Database;
   private readonly dbPath: string;
+  private readonly readonlyMode: boolean;
   private closed = false;
 
   private readonly stmtGetExistingEvent: Database.Statement;
   private readonly stmtInsertEvent: Database.Statement;
+  private readonly stmtInsertEventFts: Database.Statement;
   private readonly stmtUpdateExistingEvent: Database.Statement;
   private readonly stmtUpsertEdge: Database.Statement;
   private readonly stmtPatchEdgeDstPubkey: Database.Statement;
@@ -203,20 +220,24 @@ export class SqliteEventRepository implements EventRepository {
 
   private readonly txPrune: (nowSec: number, retentionDays: number) => PruneResult;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { readonly?: boolean }) {
     this.dbPath = dbPath;
-    if (dbPath !== ':memory:') {
+    this.readonlyMode = options?.readonly === true;
+    if (dbPath !== ':memory:' && !this.readonlyMode) {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
 
-    this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = NORMAL');
+    this.db = new Database(dbPath, this.readonlyMode ? { readonly: true } : undefined);
     this.db.pragma('busy_timeout = 5000');
     this.db.pragma('temp_store = MEMORY');
     this.db.pragma('cache_size = -32000'); // ~32 MiB page cache
 
-    this.db.exec(SCHEMA_SQL);
+    if (!this.readonlyMode) {
+      this.db.pragma('journal_mode = WAL');
+      this.db.pragma('synchronous = NORMAL');
+      this.db.exec(SCHEMA_SQL);
+      this.ensureFtsPopulated();
+    }
 
     this.stmtGetExistingEvent = this.db.prepare(
       'SELECT relays, is_isolated, has_reply, has_quote, is_backfill FROM events WHERE id = ?',
@@ -230,6 +251,9 @@ export class SqliteEventRepository implements EventRepository {
         @is_isolated, @has_reply, @has_quote, @relays, @is_backfill, @ingested_at
       )
     `);
+    this.stmtInsertEventFts = this.db.prepare(
+      'INSERT INTO events_fts (rowid, id, content) VALUES (?, ?, ?)',
+    );
     this.stmtUpdateExistingEvent = this.db.prepare(`
       UPDATE events
       SET relays = @relays,
@@ -338,10 +362,11 @@ export class SqliteEventRepository implements EventRepository {
           incomingAuthors.set(ev.id, ev.pubkey);
           const existing = this.stmtGetExistingEvent.get(ev.id) as ExistingEventRow | undefined;
           if (!existing) {
-            this.stmtInsertEvent.run({
+            const info = this.stmtInsertEvent.run({
               ...ev,
               relays: JSON.stringify(Array.from(new Set(ev.relays))),
             });
+            this.stmtInsertEventFts.run(info.lastInsertRowid, ev.id, ev.content);
             newEvents += 1;
           } else {
             const mergedRelays = Array.from(
@@ -406,6 +431,16 @@ export class SqliteEventRepository implements EventRepository {
 
     const stmtPruneEdges = this.db.prepare('DELETE FROM edges WHERE created_at < ?');
     const stmtPruneHashtags = this.db.prepare('DELETE FROM event_hashtags WHERE created_at < ?');
+    const stmtPruneEventsFts = this.db.prepare(`
+      DELETE FROM events_fts
+      WHERE rowid IN (
+        SELECT rowid FROM events
+        WHERE created_at < ?
+          AND NOT EXISTS (
+            SELECT 1 FROM edges WHERE edges.dst_event_id = events.id
+          )
+      )
+    `);
     const stmtPruneEvents = this.db.prepare(`
       DELETE FROM events
       WHERE created_at < ?
@@ -420,9 +455,10 @@ export class SqliteEventRepository implements EventRepository {
       const cutoff = nowSec - retentionDays * 86400;
       const missingCutoff = nowSec - 24 * 3600;
 
-      // Order matters: drop expired edges first so unreferenced old parents are pruned cleanly.
+      // Order matters: drop expired edges first, then delete FTS rows by matching rowid, then events.
       const prunedEdges = stmtPruneEdges.run(cutoff).changes;
       const prunedHashtags = stmtPruneHashtags.run(cutoff).changes;
+      stmtPruneEventsFts.run(cutoff);
       const prunedEvents = stmtPruneEvents.run(cutoff).changes;
       const prunedStats = stmtPruneStats.run(cutoff).changes;
       const prunedMissing = stmtPruneMissing.run(missingCutoff).changes;
@@ -435,6 +471,26 @@ export class SqliteEventRepository implements EventRepository {
         prunedMissing,
       };
     });
+  }
+
+  private ensureFtsPopulated(): void {
+    const evCount = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }
+    ).cnt;
+    if (evCount === 0) return;
+
+    const ftsCount = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM events_fts').get() as { cnt: number }
+    ).cnt;
+    if (ftsCount === 0) {
+      const t0 = performance.now();
+      this.db.exec(
+        'INSERT INTO events_fts (rowid, id, content) SELECT rowid, id, content FROM events',
+      );
+      console.log(
+        `[db] Built initial FTS5 trigram index for ${evCount} existing events in ${Math.round(performance.now() - t0)}ms`,
+      );
+    }
   }
 
   upsertNormalizedBatch(
@@ -457,6 +513,11 @@ export class SqliteEventRepository implements EventRepository {
   pruneExpired(nowSec: number, retentionDays: number): PruneResult {
     const result = this.txPrune(nowSec, retentionDays);
     this.db.pragma('optimize');
+    try {
+      this.db.pragma('wal_checkpoint(PASSIVE)');
+    } catch {
+      // ignore for in-memory DB
+    }
     return result;
   }
 
@@ -527,6 +588,159 @@ export class SqliteEventRepository implements EventRepository {
       ...(r.nip05 ? { nip05: r.nip05 } : {}),
       updated_at: r.updated_at,
     }));
+  }
+
+  getAuthorPairAggregates(): {
+    pairs: AuthorPairAggregate[];
+    postCountByAuthor: Map<string, number>;
+    earliestTs: number | null;
+    latestTs: number | null;
+  } {
+    const pairs = this.db
+      .prepare(`
+        SELECT
+          src_pubkey,
+          dst_pubkey,
+          COUNT(DISTINCT CASE WHEN edge_type IN ('reply', 'root') THEN src_event_id || ':' || dst_event_id END) AS reply_count,
+          COUNT(DISTINCT CASE WHEN edge_type = 'quote' THEN src_event_id || ':' || dst_event_id END) AS quote_count
+        FROM edges
+        WHERE dst_pubkey IS NOT NULL AND src_pubkey != dst_pubkey
+        GROUP BY src_pubkey, dst_pubkey
+      `)
+      .all() as AuthorPairAggregate[];
+
+    const authorRows = this.db
+      .prepare('SELECT pubkey, COUNT(*) AS cnt FROM events GROUP BY pubkey')
+      .all() as Array<{ pubkey: string; cnt: number }>;
+    const postCountByAuthor = new Map<string, number>();
+    for (const r of authorRows) {
+      postCountByAuthor.set(r.pubkey, r.cnt);
+    }
+
+    const span = this.db
+      .prepare('SELECT MIN(created_at) AS min_ts, MAX(created_at) AS max_ts FROM events')
+      .get() as { min_ts: number | null; max_ts: number | null };
+
+    return {
+      pairs,
+      postCountByAuthor,
+      earliestTs: span.min_ts,
+      latestTs: span.max_ts,
+    };
+  }
+
+  /** Load lightweight metadata (excluding heavy `content` bodies) for scalable graph scoring */
+  getLightweightEventsSince(minTs: number): StoredEvent[] {
+    const rows = this.db
+      .prepare(`
+        SELECT id, pubkey, created_at, clean_len, lang, is_isolated, has_reply, has_quote, relays, is_backfill, ingested_at
+        FROM events
+        WHERE created_at >= ?
+      `)
+      .all(minTs) as Array<Omit<StoredEventRow, 'content'>>;
+    return rows.map((r) => ({
+      id: r.id,
+      pubkey: r.pubkey,
+      created_at: r.created_at,
+      content: '',
+      clean_len: r.clean_len,
+      lang: r.lang as LangCode,
+      is_isolated: r.is_isolated === 1 ? 1 : 0,
+      has_reply: r.has_reply === 1 ? 1 : 0,
+      has_quote: r.has_quote === 1 ? 1 : 0,
+      relays: parseRelayList(r.relays),
+      is_backfill: r.is_backfill === 1 ? 1 : 0,
+      ingested_at: r.ingested_at,
+    }));
+  }
+
+  getEdgesSince(minTs: number): StoredEdge[] {
+    return this.db
+      .prepare(
+        'SELECT key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges WHERE created_at >= ?',
+      )
+      .all(minTs) as StoredEdge[];
+  }
+
+  getHashtagsForEventIds(ids: string[]): StoredHashtag[] {
+    const unique = Array.from(new Set(ids));
+    if (unique.length === 0) return [];
+    const out: StoredHashtag[] = [];
+    for (const chunk of chunkArray(unique, 400)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT key, event_id, tag, created_at FROM event_hashtags WHERE event_id IN (${placeholders})`,
+        )
+        .all(...chunk) as StoredHashtag[];
+      for (const r of rows) out.push(r);
+    }
+    return out;
+  }
+
+  /**
+   * Fast SQLite-backed search:
+   * - `#hashtag`: indexed lookup in event_hashtags
+   * - 3+ char terms: FTS5 trigram index MATCH joined by integer rowid
+   * - 1-2 char terms: time-bounded LIKE fallback with escaped wildcards
+   */
+  searchEventIdsByTerms(terms: string[], minTs: number, limit = 600): string[] {
+    const cleanedTerms = terms.map((t) => t.trim()).filter(Boolean).slice(0, 6);
+    if (cleanedTerms.length === 0) return [];
+    const safeLimit = Math.max(1, Math.min(2000, limit));
+
+    const matchIds = new Set<string>();
+    const perTermLimit = Math.max(200, Math.ceil(safeLimit / cleanedTerms.length));
+
+    for (const rawTerm of cleanedTerms) {
+      if (rawTerm.startsWith('#') && rawTerm.length > 1) {
+        const tag = rawTerm.slice(1).toLowerCase();
+        const rows = this.db
+          .prepare(
+            'SELECT event_id FROM event_hashtags WHERE tag = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?',
+          )
+          .all(tag, minTs, perTermLimit) as Array<{ event_id: string }>;
+        for (const r of rows) matchIds.add(r.event_id);
+        continue;
+      }
+
+      const charLen = Array.from(rawTerm).length;
+      if (charLen >= 3) {
+        try {
+          const phrase = escapeFtsPhrase(rawTerm);
+          const rows = this.db
+            .prepare(`
+              SELECT e.id
+              FROM events_fts f
+              JOIN events e ON e.rowid = f.rowid
+              WHERE f.content MATCH ? AND e.created_at >= ?
+              ORDER BY e.created_at DESC
+              LIMIT ?
+            `)
+            .all(phrase, minTs, perTermLimit) as Array<{ id: string }>;
+          for (const r of rows) matchIds.add(r.id);
+        } catch {
+          // Safe fallback if any exotic Unicode punctuation breaks FTS syntax
+          const pattern = `%${escapeLikePattern(rawTerm)}%`;
+          const rows = this.db
+            .prepare(
+              "SELECT id FROM events WHERE created_at >= ? AND content LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?",
+            )
+            .all(minTs, pattern, perTermLimit) as Array<{ id: string }>;
+          for (const r of rows) matchIds.add(r.id);
+        }
+      } else {
+        const pattern = `%${escapeLikePattern(rawTerm)}%`;
+        const rows = this.db
+          .prepare(
+            "SELECT id FROM events WHERE created_at >= ? AND content LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?",
+          )
+          .all(minTs, pattern, perTermLimit) as Array<{ id: string }>;
+        for (const r of rows) matchIds.add(r.id);
+      }
+    }
+
+    return Array.from(matchIds).slice(0, safeLimit);
   }
 
   getEventsByIds(ids: string[]): StoredEvent[] {
@@ -807,10 +1021,12 @@ export class SqliteEventRepository implements EventRepository {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    try {
-      this.db.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {
-      // ignore if read-only or in-memory
+    if (!this.readonlyMode) {
+      try {
+        this.db.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {
+        // ignore if read-only or in-memory
+      }
     }
     this.db.close();
   }

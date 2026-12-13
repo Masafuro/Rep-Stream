@@ -1,3 +1,4 @@
+import type { AuthorPairAggregate } from '../../src/core/pagerank';
 import type {
   AuthorMetrics,
   IngestStatBucket,
@@ -81,8 +82,18 @@ export interface EventRepository {
   getAllEdges(): StoredEdge[];
   getAllHashtags(): StoredHashtag[];
   getAllProfiles(): StoredProfile[];
+  getAuthorPairAggregates(): {
+    pairs: AuthorPairAggregate[];
+    postCountByAuthor: Map<string, number>;
+    earliestTs: number | null;
+    latestTs: number | null;
+  };
+  getLightweightEventsSince(minTs: number): StoredEvent[];
+  getEdgesSince(minTs: number): StoredEdge[];
+  searchEventIdsByTerms(terms: string[], minTs: number, limit?: number): string[];
   getEventsByIds(ids: string[]): StoredEvent[];
   getEdgesTouchingEventIds(ids: string[]): StoredEdge[];
+  getHashtagsForEventIds(ids: string[]): StoredHashtag[];
   getProfilesByPubkeys(pubkeys: string[]): StoredProfile[];
   getStaleOrMissingProfilePubkeys(pubkeys: string[], nowSec: number, ttlSec: number): string[];
 

@@ -6,21 +6,26 @@ import {
   triggerServerBackfill,
   type ServerStatusResponse,
 } from './api/serverClient';
+import { useAuth } from './auth/AuthContext';
 import { DEFAULT_RELAYS, type RelayRegion } from './config/relays';
 import {
   DEFAULT_MATH_PARAMS,
   type FrontSummary,
   type RegionFilter,
+  type StoredEdge,
+  type StoredEvent,
   type StoredProfile,
   type TimeWindow,
 } from './core/types';
 import { FrontBoard } from './components/FrontBoard';
 import { LoginView } from './components/LoginView';
+import { PostDock } from './components/PostDock';
 import { SearchHome } from './components/SearchHome';
 import { SerpHeader } from './components/SerpHeader';
 import { SettingsView } from './components/SettingsView';
 import { ThreadReader } from './components/ThreadReader';
 import { NostrIngestor, type IngestorState } from './nostr/ingestor';
+import type { ComposeTarget, PublishReport } from './nostr/publisher';
 import { clearAllData, db } from './storage/db';
 import { downloadSnapshotFile, importSnapshotJson } from './storage/snapshot';
 import { MathWorkerClient } from './worker/mathClient';
@@ -29,10 +34,15 @@ type Screen = 'home' | 'results' | 'thread' | 'settings' | 'login';
 type DataMode = 'detecting' | 'server' | 'local';
 
 export const App: React.FC = () => {
+  const { session, profile: authProfile } = useAuth();
   const [dataMode, setDataMode] = useState<DataMode>('detecting');
   const [serverStatus, setServerStatus] = useState<ServerStatusResponse | null>(null);
   const [screen, setScreen] = useState<Screen>('home');
   const [returnScreen, setReturnScreen] = useState<Screen>('home');
+  const [composeTarget, setComposeTarget] = useState<ComposeTarget | null>(null);
+  const [optimisticUpdates, setOptimisticUpdates] = useState<
+    Array<{ event: StoredEvent; edges: StoredEdge[] }>
+  >([]);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('repstream_theme');
     return saved === 'dark' ? 'dark' : 'light';
@@ -328,9 +338,42 @@ export const App: React.FC = () => {
     }
   };
 
+  // Clear reply/quote target automatically when navigating away from thread screen (anti-mispost)
+  useEffect(() => {
+    if (screen !== 'thread') {
+      setComposeTarget(null);
+    }
+  }, [screen]);
+
   const openLogin = () => {
     setReturnScreen(screen === 'login' ? 'home' : screen);
     setScreen('login');
+  };
+
+  const handleComposeTarget = (target: ComposeTarget) => {
+    if (!session) {
+      showToast('返信・引用するにはログインしてください');
+      openLogin();
+      return;
+    }
+    setComposeTarget(target);
+  };
+
+  const handlePublished = (report: PublishReport, publishedTarget: ComposeTarget | null) => {
+    if (authProfile) {
+      mergeProfiles({ [authProfile.pubkey]: authProfile });
+    }
+    setOptimisticUpdates((prev) => [
+      ...prev.slice(-30),
+      { event: report.storedEvent, edges: report.storedEdges },
+    ]);
+    const label =
+      publishedTarget?.mode === 'reply'
+        ? '返信を送信しました'
+        : publishedTarget?.mode === 'quote'
+          ? '引用投稿を送信しました'
+          : '投稿を送信しました';
+    showToast(`${label}（${report.acceptedRelays.length}リレー受理）`);
   };
 
   const handleDig = async (region: 'all' | RelayRegion) => {
@@ -436,7 +479,7 @@ export const App: React.FC = () => {
   const isServerMode = dataMode === 'server';
 
   return (
-    <div className="app-root">
+    <div className={`app-root ${screen !== 'login' ? 'has-post-dock' : ''}`}>
       {screen === 'login' ? (
         <LoginView
           onSuccess={(label) => {
@@ -504,9 +547,11 @@ export const App: React.FC = () => {
                 front={selectedFront}
                 profiles={profiles}
                 theme={theme}
+                optimisticUpdates={optimisticUpdates}
                 onLoadThread={handleLoadThread}
                 onBack={() => setScreen('results')}
                 onBackfillFront={handleBackfillFront}
+                onComposeTarget={handleComposeTarget}
               />
             )}
 
@@ -538,6 +583,16 @@ export const App: React.FC = () => {
             )}
           </main>
         </>
+      )}
+
+      {screen !== 'login' && (
+        <PostDock
+          target={composeTarget}
+          profiles={profiles}
+          onClearTarget={() => setComposeTarget(null)}
+          onOpenLogin={openLogin}
+          onPublished={handlePublished}
+        />
       )}
 
       {toast && <div className="minimal-toast">{toast}</div>}

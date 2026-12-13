@@ -84,7 +84,7 @@ export class ServerBackfiller {
         this.backfillProfiles(candidates.pubkeys.slice(0, MAX_BATCH_SIZE)),
       ]);
       if (foundEvents > 0) {
-        this.scorer.recompute();
+        void this.scorer.scheduleCompute('short');
       } else if (foundProfiles > 0) {
         this.scorer.refreshProfiles();
       }

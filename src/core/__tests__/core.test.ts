@@ -78,6 +78,11 @@ describe('sanitize', () => {
     ).toBe(true);
     expect(
       isMachinePayload(
+        'ps2:U+u/IFyZaqqtSq+V72MAQw==:cWOUQtS2WbTHerW7dfQHum+hW/WpQVo6RoV1hV4GdtuS93n3OLtWXIZao8CMc0q0EmzvsExhU7vU15rhlFOdrROuW7y',
+      ),
+    ).toBe(true);
+    expect(
+      isMachinePayload(
         'Check out this essay on decentralization https://example.com/very-long-article-slug-that-exceeds-forty-characters-easily',
       ),
     ).toBe(false);
@@ -414,5 +419,47 @@ describe('front search & trending terms', () => {
     const trending = extractTrendingTerms([f1, f2], tags, 5);
     expect(trending.some((t) => t.term === '#nostr')).toBe(true);
     expect(trending.some((t) => t.term === 'protocol')).toBe(true);
+  });
+
+  it('collapses 100-key disposable sybil reply swarm to zero Rep while preserving real bidirectional discourse', () => {
+    const baseTs = 1_750_000_000;
+    const humanA = hex('a001');
+    const humanB = hex('a002');
+    const humanC = hex('a003');
+    const seoBot = hex('b001');
+
+    const events: StoredEvent[] = [
+      makeStoredEvent(hex('e001'), humanA, baseTs, 'Real human thesis on open protocols.'),
+      makeStoredEvent(hex('e002'), humanB, baseTs + 60, 'Thoughtful reply to human A.'),
+      makeStoredEvent(hex('e003'), humanA, baseTs + 120, 'Follow-up counterargument to human B.'),
+      makeStoredEvent(hex('e004'), humanC, baseTs + 180, 'Third human joining the discussion.'),
+      makeStoredEvent(hex('e005'), humanB, baseTs + 240, 'Responding to human C as well.'),
+      makeStoredEvent(hex('s001'), seoBot, baseTs, '#SEO https://spam.example.com'),
+    ];
+    const edges: StoredEdge[] = [
+      makeEdge(hex('e002'), hex('e001'), humanB, humanA, 'reply', baseTs + 60),
+      makeEdge(hex('e003'), hex('e002'), humanA, humanB, 'reply', baseTs + 120),
+      makeEdge(hex('e004'), hex('e002'), humanC, humanB, 'reply', baseTs + 180),
+      makeEdge(hex('e005'), hex('e004'), humanB, humanC, 'reply', baseTs + 240),
+    ];
+
+    // 100 disposable sybil keys (inDeg=0, bidir=0) all reply to seoBot
+    for (let i = 0; i < 100; i++) {
+      const sybilPk = `c${i.toString(16).padStart(4, '0')}`.padEnd(64, '0');
+      const sybilEv = `d${i.toString(16).padStart(4, '0')}`.padEnd(64, '0');
+      events.push(
+        makeStoredEvent(sybilEv, sybilPk, baseTs + 300 + i, 'ETH Airdrop Claim Now!'),
+      );
+      edges.push(makeEdge(sybilEv, hex('s001'), sybilPk, seoBot, 'reply', baseTs + 300 + i));
+    }
+
+    const metrics = computeAuthorMetrics(events, edges, DEFAULT_MATH_PARAMS, baseTs + 1000, 14);
+    const repHumanA = metrics.get(humanA)?.rep_score ?? 0;
+    const repHumanB = metrics.get(humanB)?.rep_score ?? 0;
+    const repSeoBot = metrics.get(seoBot)?.rep_score ?? 0;
+
+    expect(repHumanA).toBeGreaterThan(0.5);
+    expect(repHumanB).toBeGreaterThan(0.5);
+    expect(repSeoBot).toBe(0);
   });
 });

@@ -4,6 +4,15 @@ const URL_REGEX = /https?:\/\/[^\s<>()]+/gi;
 const NOSTR_URI_REGEX = /nostr:[a-z0-9]+/gi;
 const HASHTAG_REGEX = /(^|\s)#[^\s#]+/g;
 const BASE64_HEX_TOKEN_REGEX = /^[A-Za-z0-9+/=_-]{40,}$/;
+const COLON_CIPHER_TOKEN_REGEX =
+  /^[A-Za-z0-9_-]{1,12}:[A-Za-z0-9+/=_-]{16,}(?::[A-Za-z0-9+/=_-]{16,})+$/;
+
+function isMachineBlobToken(token: string): boolean {
+  return (
+    BASE64_HEX_TOKEN_REGEX.test(token) ||
+    (token.length >= 40 && COLON_CIPHER_TOKEN_REGEX.test(token))
+  );
+}
 
 export const MAX_FUTURE_SKEW_SEC = 300;
 export const DEFAULT_RETENTION_DAYS = 14;
@@ -47,18 +56,18 @@ export function isMachinePayload(content: string): boolean {
 
   if (!stripped) return false;
 
-  // Entire non-URL content is a single unbroken 40+ Base64/Hex token
-  if (BASE64_HEX_TOKEN_REGEX.test(stripped)) {
+  // Entire non-URL content is a single unbroken 40+ Base64/Hex or colon-delimited cipher token
+  if (isMachineBlobToken(stripped)) {
     return true;
   }
 
-  // Multi-token payload dominated (>= 75% of chars) by 40+ char Base64/Hex blobs
+  // Multi-token payload dominated (>= 75% of chars) by 40+ char Base64/Hex/cipher blobs
   const tokens = stripped.split(/\s+/).filter(Boolean);
   let blobChars = 0;
   let totalChars = 0;
   for (const token of tokens) {
     totalChars += token.length;
-    if (BASE64_HEX_TOKEN_REGEX.test(token)) {
+    if (isMachineBlobToken(token)) {
       blobChars += token.length;
     }
   }

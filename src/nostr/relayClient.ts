@@ -93,6 +93,29 @@ export class RelayClient {
     this.emitState();
   }
 
+  /** Force-recycle a silently stalled socket while keeping persistent subscriptions intact */
+  forceReconnect(): void {
+    if (!this.shouldReconnect) return;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const prev = this.ws;
+    this.ws = null;
+    if (prev) {
+      prev.onclose = null;
+      prev.onerror = null;
+      prev.onmessage = null;
+      try {
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.reconnectDelay = MIN_BACKOFF_MS;
+    this.openSocket();
+  }
+
   private openSocket(): void {
     this.state = this.reconnectDelay > MIN_BACKOFF_MS ? 'reconnecting' : 'connecting';
     this.emitState();
