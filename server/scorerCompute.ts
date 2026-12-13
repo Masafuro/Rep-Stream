@@ -1,4 +1,4 @@
-import { extractFronts } from '../src/core/fronts';
+import { extractFrontsForRegions } from '../src/core/fronts';
 import { computeAuthorMetricsFromAggregates } from '../src/core/pagerank';
 import {
   DEFAULT_MATH_PARAMS,
@@ -72,24 +72,29 @@ export interface ComputedSnapshot {
 }
 
 /**
- * Compute sybil-resistant 14-day Author PageRank and/or preset window rankings
- * without loading full event bodies into memory.
+ * Compute sybil-resistant 14-day Author PageRank (including SQL-aggregated reply delays)
+ * and single-pass multi-region preset rankings without loading full event bodies into memory.
  */
 export function computeScorerSnapshot(
   repo: EventRepository,
   options: {
     scope: 'short' | 'full';
     existingAuthorMetrics?: Map<string, AuthorMetrics>;
+    nowSec?: number;
   },
 ): ComputedSnapshot {
   const t0 = performance.now();
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const summary = repo.getStorageSummary(nowSec);
 
   let authorMetricsMap: Map<string, AuthorMetrics>;
   let computedAuthors: AuthorMetrics[] | undefined;
 
-  if (options.scope === 'full' || !options.existingAuthorMetrics || options.existingAuthorMetrics.size === 0) {
+  if (
+    options.scope === 'full' ||
+    !options.existingAuthorMetrics ||
+    options.existingAuthorMetrics.size === 0
+  ) {
     const agg = repo.getAuthorPairAggregates();
     const windowDays =
       agg.earliestTs !== null && agg.latestTs !== null
@@ -99,6 +104,7 @@ export function computeScorerSnapshot(
       {
         pairs: agg.pairs,
         postCountByAuthor: agg.postCountByAuthor,
+        replyDelaysByAuthor: agg.replyDelaysByAuthor,
       },
       DEFAULT_MATH_PARAMS,
       nowSec,
@@ -110,9 +116,9 @@ export function computeScorerSnapshot(
   }
 
   const windows = options.scope === 'short' ? SHORT_PRESET_WINDOWS : ALL_PRESET_WINDOWS;
-  const referenceTs = summary.latestTs ?? nowSec;
+  // Use real wall-clock time so stale streams are never misrepresented as fresh "24h" activity
+  const referenceTs = nowSec;
 
-  // Determine widest needed minTs for this scope so SQLite is queried once per scope
   let minNeededTs = 0;
   if (options.scope === 'short') {
     const widestSec = WINDOW_SECONDS['72h'] ?? 72 * 3600;
@@ -139,29 +145,29 @@ export function computeScorerSnapshot(
   const allWinningFronts: FrontSummary[] = [];
 
   for (const win of windows) {
+    const byRegion = extractFrontsForRegions(lightEvents, lightEdges, authorMetricsMap, {
+      window: win,
+      regions: PRESET_REGIONS,
+      model: 'E',
+      paramsForRegion: resolveDefaultParams,
+      limit: PRESET_LIMIT,
+      referenceTs,
+    });
     for (const region of PRESET_REGIONS) {
-      const fronts = extractFronts(lightEvents, lightEdges, authorMetricsMap, {
-        window: win,
-        region,
-        model: 'E',
-        params: resolveDefaultParams(region),
-        limit: PRESET_LIMIT,
-        referenceTs,
-      });
+      const fronts = byRegion[region];
       presets[`${region}:${win}`] = fronts;
       for (const f of fronts) allWinningFronts.push(f);
     }
   }
 
-  // Hydrate snippets ONLY for the top winning fronts (tiny SQLite lookup)
   hydrateFrontSnippets(repo, allWinningFronts);
 
   return {
     scope: options.scope,
     computedAt: nowSec,
     computeMs: Math.round(performance.now() - t0),
-    earliestTs: summary.earliestTs,
-    latestTs: summary.latestTs,
+    earliestTs: summary.streamEarliestTs ?? summary.earliestTs,
+    latestTs: summary.streamLatestTs ?? summary.latestTs,
     totalEvents: summary.totalEvents,
     totalEdges: summary.totalEdges,
     ...(computedAuthors ? { authorMetrics: computedAuthors } : {}),

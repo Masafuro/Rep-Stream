@@ -7,14 +7,9 @@ interface FrontBoardProps {
   query: string;
   fronts: FrontSummary[];
   profiles: Map<string, StoredProfile>;
-  serverMode?: boolean;
   backfilling: boolean;
-  nip50Searching: boolean;
   onSelectFront: (front: FrontSummary) => void;
-  onRefresh?: () => void;
-  onNip50Search: () => void;
-  onDigJp: () => void;
-  onDigAll: () => void;
+  onRefresh: () => void;
   onOpenSettings: () => void;
 }
 
@@ -50,14 +45,9 @@ export const FrontBoard: React.FC<FrontBoardProps> = ({
   query,
   fronts,
   profiles,
-  serverMode = false,
   backfilling,
-  nip50Searching,
   onSelectFront,
   onRefresh,
-  onNip50Search,
-  onDigJp,
-  onDigAll,
   onOpenSettings,
 }) => {
   const terms = useMemo(() => parseSearchTerms(query), [query]);
@@ -74,42 +64,9 @@ export const FrontBoard: React.FC<FrontBoardProps> = ({
                 : '該当する議論がまだありません。'}
           </p>
           <p className="serp-empty-sub">
-            {serverMode ? (
-              <>
-                {query
-                  ? '別のキーワードや広い時間範囲（72時間・1週間・14日間）でお試しください。'
-                  : '常駐サーバーが 24 時間収集を続けています。少し時間をおくか、時間範囲を広げてご覧ください。'}
-              </>
-            ) : query ? (
-              <>
-                <button
-                  className="inline-action-link"
-                  disabled={nip50Searching}
-                  onClick={onNip50Search}
-                >
-                  {nip50Searching ? 'Nostr 全域を検索中...' : 'Nostr 全域から追加検索する'}
-                </button>
-                {' '}か、別のキーワードでお試しください。
-              </>
-            ) : (
-              <>
-                <button
-                  className="inline-action-link"
-                  disabled={backfilling}
-                  onClick={onDigJp}
-                >
-                  日本語の過去ログを取得
-                </button>
-                {' / '}
-                <button
-                  className="inline-action-link"
-                  disabled={backfilling}
-                  onClick={onDigAll}
-                >
-                  全域の過去ログを取得
-                </button>
-              </>
-            )}
+            {query
+              ? '別のキーワードや広い時間範囲（72時間・1週間・14日間）でお試しください。'
+              : '常駐サーバーが 24 時間収集を続けています。少し時間をおくか、時間範囲を広げてご覧ください。'}
           </p>
         </div>
       ) : (
@@ -158,55 +115,13 @@ export const FrontBoard: React.FC<FrontBoardProps> = ({
       )}
 
       <div className="serp-bottom-actions">
-        {serverMode ? (
-          <>
-            {onRefresh && (
-              <>
-                <button className="inline-action-link" onClick={onRefresh}>
-                  最新の集計を再読込
-                </button>
-                <span className="footer-sep">·</span>
-              </>
-            )}
-            <button className="inline-action-link" onClick={onOpenSettings}>
-              サーバー状況・設定
-            </button>
-          </>
-        ) : (
-          <>
-            {query.trim().length > 0 && (
-              <>
-                <button
-                  className="inline-action-link"
-                  disabled={nip50Searching}
-                  onClick={onNip50Search}
-                >
-                  {nip50Searching ? 'Nostr 全域を検索中...' : 'Nostr 全域から追加検索'}
-                </button>
-                <span className="footer-sep">·</span>
-              </>
-            )}
-            <button
-              className="inline-action-link"
-              disabled={backfilling}
-              onClick={onDigJp}
-            >
-              {backfilling ? '取得中...' : 'さらに過去を取得 (JP)'}
-            </button>
-            <span className="footer-sep">·</span>
-            <button
-              className="inline-action-link"
-              disabled={backfilling}
-              onClick={onDigAll}
-            >
-              さらに過去を取得 (全域)
-            </button>
-            <span className="footer-sep">·</span>
-            <button className="inline-action-link" onClick={onOpenSettings}>
-              設定
-            </button>
-          </>
-        )}
+        <button className="inline-action-link" onClick={onRefresh}>
+          最新の集計を再読込
+        </button>
+        <span className="footer-sep">·</span>
+        <button className="inline-action-link" onClick={onOpenSettings}>
+          サーバー状況・設定
+        </button>
       </div>
     </div>
   );

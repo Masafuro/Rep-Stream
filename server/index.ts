@@ -44,6 +44,8 @@ function parseBoolFlag(raw: string | undefined, fallback: boolean): boolean | nu
   return null;
 }
 
+const bytesToMb = (bytes: number) => Number((bytes / (1024 * 1024)).toFixed(2));
+
 export function createApp(options: {
   config: ServerConfig;
   repo: EventRepository;
@@ -55,7 +57,6 @@ export function createApp(options: {
   const { config, repo, ingestor, scorer, backfiller, startedAtSec } = options;
   const app = new Hono();
 
-  // In-memory rate limits for POST /api/fronts/:id/backfill
   const ipTimestamps = new Map<string, number[]>();
   const frontCooldowns = new Map<string, number>();
 
@@ -68,18 +69,33 @@ export function createApp(options: {
     c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   });
 
-  // Health check
+  // Liveness check (process alive)
   app.get('/healthz', (c) => {
     c.header('Cache-Control', 'no-store');
     return c.text('ok\n', 200);
   });
 
+  // Readiness check (relay connectivity)
+  app.get('/readyz', (c) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const uptimeSec = Math.max(0, nowSec - startedAtSec);
+    const storage = repo.getStorageSummary(nowSec);
+    const health = ingestor.computeHealth(uptimeSec, storage.recent30mReceived);
+    c.header('Cache-Control', 'no-store');
+    if (health === 'down') {
+      return c.json({ status: 'down', health }, 503);
+    }
+    return c.json({ status: 'ok', health }, 200);
+  });
+
   // Public read-only telemetry (no secrets, no filesystem paths, no env vars)
   app.get('/api/status', (c) => {
     const nowSec = Math.floor(Date.now() / 1000);
+    const uptimeSec = Math.max(0, nowSec - startedAtSec);
     const storage = repo.getStorageSummary(nowSec);
     const ingestStatus = ingestor.getStatus();
     const scorerStatus = scorer.getStatus();
+    const health = ingestor.computeHealth(uptimeSec, storage.recent30mReceived);
 
     const calcRate = (num: number, den: number) =>
       den > 0 ? Number(((num / den) * 100).toFixed(2)) : 0;
@@ -87,22 +103,30 @@ export function createApp(options: {
     c.header('Cache-Control', 'no-store');
     return c.json({
       service: 'repstream',
-      phase: 'M2',
+      phase: 'v2',
+      health,
       nowTs: nowSec,
-      uptimeSec: Math.max(0, nowSec - startedAtSec),
+      uptimeSec,
       policy: {
         retentionDays: config.retentionDays,
         isolatedStrategy: 'memory-ring-promote-on-ref',
-        humanSpamGate: 'none (pure math)',
+        humanSpamGate: 'none (pure math + physical size cap)',
       },
       storage: {
         totalEvents: storage.totalEvents,
+        streamEvents: storage.streamEvents,
+        backfillEvents: storage.backfillEvents,
         totalEdges: storage.totalEdges,
+        streamAuthors: storage.streamAuthors,
         totalAuthors: storage.totalAuthors,
         totalProfiles: storage.totalProfiles,
+        streamEarliestTs: storage.streamEarliestTs,
+        streamLatestTs: storage.streamLatestTs,
         earliestTs: storage.earliestTs,
         latestTs: storage.latestTs,
-        dbSizeMb: Number((storage.dbSizeBytes / (1024 * 1024)).toFixed(2)),
+        dbMainMb: bytesToMb(storage.dbMainBytes),
+        dbWalMb: bytesToMb(storage.dbWalBytes),
+        dbSizeMb: bytesToMb(storage.dbSizeBytes),
       },
       scorer: scorerStatus,
       ingest: {
@@ -111,6 +135,7 @@ export function createApp(options: {
         isolatedBufferCount: ingestStatus.isolatedBufferCount,
         isolatedBufferCapacity: ingestStatus.isolatedBufferCapacity,
         promotedFromIsolatedCount: ingestStatus.promotedFromIsolatedCount,
+        ingestSeq: ingestStatus.ingestSeq,
         lastFlushAt: ingestStatus.lastFlushAt,
         lastPruneAt: ingestStatus.lastPruneAt,
         lastPruneResult: ingestStatus.lastPruneResult,
@@ -239,12 +264,20 @@ export function createApp(options: {
     return c.json(detail, 200);
   });
 
-  // On-demand polite backfill for a specific front (rate-limited + per-front cooldown)
+  // On-demand polite backfill for a specific front (503 when relays unavailable, rate-limited + cooldown)
   app.post('/api/fronts/:id/backfill', async (c) => {
     c.header('Cache-Control', 'no-store');
     const id = c.req.param('id').toLowerCase();
     if (!isHex64(id)) {
       return c.json({ error: 'Invalid event/front ID (expected 64-char hex)' }, 400);
+    }
+
+    // Fail transparently with 503 BEFORE consuming rate limit or cooldown when all relays are down
+    if (!backfiller.hasHealthyRelays()) {
+      return c.json(
+        { error: 'Relays are currently unavailable. Please try again later.' },
+        503,
+      );
     }
 
     const nowMs = Date.now();
@@ -253,7 +286,6 @@ export function createApp(options: {
       c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
       'local';
 
-    // 1. Per-IP sliding window limit
     const recentHits = (ipTimestamps.get(clientIp) ?? []).filter(
       (ts) => nowMs - ts < BACKFILL_IP_WINDOW_MS,
     );
@@ -261,7 +293,6 @@ export function createApp(options: {
       return c.json({ error: 'Rate limit exceeded. Please wait before backfilling again.' }, 429);
     }
 
-    // 2. Per-front cooldown
     const lastFrontTs = frontCooldowns.get(id) ?? 0;
     const remainingMs = BACKFILL_FRONT_COOLDOWN_MS - (nowMs - lastFrontTs);
     if (remainingMs > 0) {
@@ -283,7 +314,6 @@ export function createApp(options: {
     ipTimestamps.set(clientIp, recentHits);
     frontCooldowns.set(id, nowMs);
 
-    // Opportunistic cleanup so rate limit maps stay bounded
     if (frontCooldowns.size > 1000) {
       for (const [k, ts] of frontCooldowns) {
         if (nowMs - ts >= BACKFILL_FRONT_COOLDOWN_MS) frontCooldowns.delete(k);
@@ -307,7 +337,7 @@ export function createApp(options: {
     ]);
 
     if (foundEvents > 0) {
-      void scorer.scheduleCompute('short');
+      void scorer.scheduleCompute('short', true);
     } else if (foundProfiles > 0) {
       scorer.refreshProfiles();
     }
@@ -373,13 +403,15 @@ export function createApp(options: {
     return c.json({ error: 'Not Found' }, 404);
   });
 
-  // Static frontend assets (existing Vite dist/)
+  // Static frontend assets (Vite dist/)
   const staticRoot = path.relative(process.cwd(), config.staticDir) || '.';
   const indexHtmlPath = path.join(config.staticDir, 'index.html');
 
   app.use('*', async (c, next) => {
     await next();
-    if (c.req.path.startsWith('/api/') || c.req.path === '/healthz') return;
+    if (c.req.path.startsWith('/api/') || c.req.path === '/healthz' || c.req.path === '/readyz') {
+      return;
+    }
     if (IMMUTABLE_ASSET_RE.test(c.req.path)) {
       c.header('Cache-Control', 'public, max-age=31536000, immutable');
     } else if (
@@ -417,8 +449,14 @@ async function main() {
     retentionDays: config.retentionDays,
     isolatedRingSize: config.isolatedRingSize,
   });
-  const scorer = new ServerScorer({ repo, dbPath: config.dbPath });
+  let backfillerRef: ServerBackfiller | null = null;
+  const scorer = new ServerScorer({
+    repo,
+    dbPath: config.dbPath,
+    getChangeSeq: () => ingestor.getIngestSeq() + (backfillerRef?.getBackfillSeq() ?? 0),
+  });
   const backfiller = new ServerBackfiller({ repo, ingestor, scorer });
+  backfillerRef = backfiller;
 
   const app = createApp({ config, repo, ingestor, scorer, backfiller, startedAtSec });
 
@@ -434,7 +472,7 @@ async function main() {
     },
     (info) => {
       console.log(
-        `[repstream] Server listening on http://${info.address}:${info.port} (phase=M2, retention=${config.retentionDays}d, relays=${config.relays.filter((r) => r.enabled).length})`,
+        `[repstream] Server listening on http://${info.address}:${info.port} (phase=v2, retention=${config.retentionDays}d, relays=${config.relays.filter((r) => r.enabled).length})`,
       );
     },
   );

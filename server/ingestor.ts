@@ -12,22 +12,24 @@ import {
 } from '../src/core/sanitize';
 import type {
   RawNostrEvent,
+  RelayCursor,
   StoredEdge,
   StoredEvent,
   StoredHashtag,
 } from '../src/core/types';
-import { RelayClient, type NostrFilter, type RelayStatusSnapshot } from '../src/nostr/relayClient';
 import type { EventRepository, PruneResult, StatDelta } from './db/repository';
+import type { NostrFilter, RelayConnection, ServerRelaySnapshot } from './relay/relayConnection';
+import { RelayPool, type ServiceHealth } from './relay/relayPool';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const FLUSH_INTERVAL_MS = 500;
-const FLUSH_BATCH_THRESHOLD = 500;
+const FLUSH_INTERVAL_MS = 5_000;
+const FLUSH_BATCH_THRESHOLD = 1_000;
 const PRUNE_INTERVAL_MS = 3600 * 1000;
-const WATCHDOG_INTERVAL_MS = 60_000;
-const SILENT_TIMEOUT_GLOBAL_MS = 5 * 60_000;
-const SILENT_TIMEOUT_JP_MS = 15 * 60_000;
 const MAX_KNOWN_AUTHORS = 250_000;
+const MAX_SEEN_EVENT_IDS = 150_000;
+export const MAX_EVENT_CONTENT_CHARS = 8_192;
+export const MAX_EVENT_HASHTAGS = 10;
 
 export interface ServerIngestorStatus {
   running: boolean;
@@ -36,10 +38,11 @@ export interface ServerIngestorStatus {
   isolatedBufferCount: number;
   isolatedBufferCapacity: number;
   promotedFromIsolatedCount: number;
+  ingestSeq: number;
   lastFlushAt: number | null;
   lastPruneAt: number | null;
   lastPruneResult: PruneResult | null;
-  relays: Array<Pick<RelayConfig, 'url' | 'label' | 'region' | 'enabled'> & RelayStatusSnapshot>;
+  relays: ServerRelaySnapshot[];
 }
 
 export class ServerIngestor {
@@ -48,17 +51,20 @@ export class ServerIngestor {
   private readonly retentionDays: number;
   private readonly retentionSec: number;
   private readonly isolatedRingSize: number;
+  private readonly pool: RelayPool;
 
-  private readonly clients = new Map<string, RelayClient>();
   private readonly liveFilters = new Map<string, NostrFilter>();
   private readonly relayNewestTs = new Map<string, number>();
   private readonly relayOldestTs = new Map<string, number>();
   private readonly relayFetchedCount = new Map<string, number>();
+  private readonly dirtyCursorRelays = new Set<string>();
 
   /** Bounded insertion-order map holding isolated posts in memory until referenced */
   private readonly isolatedRing = new Map<string, StoredEvent>();
   /** Bounded lookup map of eventId -> pubkey for fast dst_pubkey resolution */
   private readonly knownEventAuthors = new Map<string, string>();
+  /** Bounded insertion-order set to deduplicate cross-relay redeliveries before touching SQLite */
+  private readonly seenEventIds = new Set<string>();
 
   private pendingEvents: StoredEvent[] = [];
   private pendingEdges: StoredEdge[] = [];
@@ -66,11 +72,11 @@ export class ServerIngestor {
   private pendingStats: StatDelta[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
-  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
   private running = false;
   private bootstrapping = false;
   private promotedFromIsolatedCount = 0;
+  private ingestSeq = 0;
   private lastFlushAt: number | null = null;
   private lastPruneAt: number | null = null;
   private lastPruneResult: PruneResult | null = null;
@@ -80,16 +86,30 @@ export class ServerIngestor {
     relays: RelayConfig[];
     retentionDays: number;
     isolatedRingSize: number;
+    pool?: RelayPool;
   }) {
     this.repo = options.repo;
     this.configs = options.relays.map((r) => ({ ...r }));
     this.retentionDays = options.retentionDays;
     this.retentionSec = options.retentionDays * 86400;
     this.isolatedRingSize = options.isolatedRingSize;
+    this.pool = options.pool ?? new RelayPool({ relays: this.configs });
   }
 
-  getClients(): RelayClient[] {
-    return Array.from(this.clients.values());
+  getIngestSeq(): number {
+    return this.ingestSeq;
+  }
+
+  getRelayPool(): RelayPool {
+    return this.pool;
+  }
+
+  getOpenConnections(): RelayConnection[] {
+    return this.pool.getOpenConnections();
+  }
+
+  computeHealth(uptimeSec: number, recent30mReceived: number): ServiceHealth {
+    return this.pool.computeHealth(uptimeSec, recent30mReceived);
   }
 
   getStatus(): ServerIngestorStatus {
@@ -100,27 +120,11 @@ export class ServerIngestor {
       isolatedBufferCount: this.isolatedRing.size,
       isolatedBufferCapacity: this.isolatedRingSize,
       promotedFromIsolatedCount: this.promotedFromIsolatedCount,
+      ingestSeq: this.ingestSeq,
       lastFlushAt: this.lastFlushAt,
       lastPruneAt: this.lastPruneAt,
       lastPruneResult: this.lastPruneResult,
-      relays: this.configs.map((cfg) => {
-        const client = this.clients.get(cfg.url);
-        const snap: RelayStatusSnapshot = client
-          ? client.getStatus()
-          : {
-              url: cfg.url,
-              state: 'idle',
-              receivedCount: 0,
-              lastError: null,
-              lastMessageAt: null,
-            };
-        return {
-          label: cfg.label,
-          region: cfg.region,
-          enabled: cfg.enabled,
-          ...snap,
-        };
-      }),
+      relays: this.pool.getSnapshots(),
     };
   }
 
@@ -128,19 +132,16 @@ export class ServerIngestor {
     if (this.running) return;
     this.running = true;
 
-    // 1. Hydrate recent eventId -> pubkey lookup from SQLite
+    // 1. Hydrate recent eventId -> pubkey lookup and dedup set from SQLite
     const recentAuthors = this.repo.loadRecentEventAuthors(MAX_KNOWN_AUTHORS);
     for (const [id, pubkey] of recentAuthors) {
       this.knownEventAuthors.set(id, pubkey);
+      if (this.seenEventIds.size < MAX_SEEN_EVENT_IDS) {
+        this.seenEventIds.add(id);
+      }
     }
 
-    // 2. Run 14-day retention prune on startup and hourly thereafter
-    this.runPrune();
-    this.pruneTimer = setInterval(() => {
-      this.runPrune();
-    }, PRUNE_INTERVAL_MS);
-
-    // 3. Connect all enabled relays
+    // 2. Load saved relay cursors
     const enabledRelays = this.configs.filter((r) => r.enabled);
     for (const cfg of enabledRelays) {
       const existingCursor = this.repo.getRelayCursor(cfg.url);
@@ -153,31 +154,28 @@ export class ServerIngestor {
         }
         this.relayFetchedCount.set(cfg.url, existingCursor.total_fetched);
       }
-      const client = new RelayClient(cfg.url);
-      this.clients.set(cfg.url, client);
-      client.connect();
     }
 
-    // 4. Bootstrap recent history / gap catch-up in background while starting live stream
+    // 3. Run 14-day retention prune on startup and hourly thereafter
+    this.runPrune();
+    this.pruneTimer = setInterval(() => {
+      this.runPrune();
+    }, PRUNE_INTERVAL_MS);
+
+    // 4. Start RelayPool (FSM connections + all-states watchdog)
+    this.pool.start();
+
+    // 5. Bootstrap recent history / gap catch-up in background while registering persistent live subscriptions
     this.bootstrapping = true;
     void Promise.all(enabledRelays.map((cfg) => this.bootstrapAndSubscribe(cfg))).finally(() => {
       this.bootstrapping = false;
     });
-
-    // 5. Watchdog to recycle half-open / silently stalled relay connections
-    this.watchdogTimer = setInterval(() => {
-      this.checkSilentRelays();
-    }, WATCHDOG_INTERVAL_MS);
   }
 
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
 
-    if (this.watchdogTimer !== null) {
-      clearInterval(this.watchdogTimer);
-      this.watchdogTimer = null;
-    }
     if (this.pruneTimer !== null) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
@@ -187,21 +185,18 @@ export class ServerIngestor {
       this.flushTimer = null;
     }
 
-    for (const client of this.clients.values()) {
-      client.disconnect();
-    }
-    this.clients.clear();
+    this.pool.stop();
     this.liveFilters.clear();
 
-    // Flush all remaining buffered events, edges, stats, and relay cursors before DB close
+    // Flush all remaining buffered events, edges, stats, and dirty relay cursors before DB close
     this.flushNow();
   }
 
   private async bootstrapAndSubscribe(cfg: RelayConfig): Promise<void> {
-    const client = this.clients.get(cfg.url);
-    if (!client) return;
+    const conn = this.pool.getConnection(cfg.url);
+    if (!conn) return;
 
-    const opened = await client.waitUntilOpen(10_000);
+    const opened = await conn.waitUntilOpen(10_000);
     if (!this.running) return;
 
     const nowSec = Math.floor(Date.now() / 1000);
@@ -221,7 +216,7 @@ export class ServerIngestor {
           since,
           ...(until !== undefined ? { until } : {}),
         };
-        const batch = await client.fetchOnce(filter, 8000);
+        const batch = await conn.fetchOnce(filter, 8000);
         if (!this.running || batch.length === 0) break;
 
         let minTs = Number.POSITIVE_INFINITY;
@@ -241,27 +236,30 @@ export class ServerIngestor {
 
     if (!this.running) return;
 
-    // Start persistent live subscription; filter.since advances as new events arrive so reconnects stay polite.
-    const liveSince = Math.max(
-      (this.relayNewestTs.get(cfg.url) ?? Math.floor(Date.now() / 1000)) - 30,
-      Math.floor(Date.now() / 1000) - 300,
-    );
+    // Persistent live subscription: starts from last known cursor (clamped to retention window) so even slow-opening relays catch gaps.
+    const latestKnown = this.relayNewestTs.get(cfg.url);
+    const liveSince =
+      latestKnown !== null && latestKnown !== undefined
+        ? Math.max(latestKnown - 60, minValidTs)
+        : Math.max(Math.floor(Date.now() / 1000) - 300, minValidTs);
+
     const liveFilter: NostrFilter = {
       kinds: [1],
       since: liveSince,
     };
     this.liveFilters.set(cfg.url, liveFilter);
 
-    client.subscribe('live', liveFilter, (ev) => {
+    conn.subscribe('live', liveFilter, (ev) => {
       this.ingestRawEvent(ev, cfg.url);
     });
   }
 
   /**
-   * Normalize and route a single raw kind:1 event under the 14-day pure-math ingest policy:
-   * - Enforce [now - 14d, now + 300s] time gate
-   * - Drop only non-human machine payloads (JSON / 40+ Base64/Hex); keep human spam/bursts for math engine
-   * - Hold isolated posts in memory ring buffer and promote to SQLite immediately when referenced
+   * Normalize and route a single raw kind:1 event under v2 pure-math + storage-hygiene policy:
+   * - Enforce [now - 14d, now + 300s] time gate and lowercase hex IDs
+   * - Deduplicate cross-relay redeliveries in memory before touching SQLite
+   * - Drop non-human machine payloads and oversized (>8192 char) payloads; cap hashtags at 10
+   * - Keep isolated posts in memory ring buffer and promote to SQLite immediately when referenced
    */
   ingestRawEvent(ev: RawNostrEvent, relayUrl: string): void {
     if (!ev || ev.kind !== 1) return;
@@ -271,7 +269,10 @@ export class ServerIngestor {
     const nowSec = Math.floor(Date.now() / 1000);
     if (!isValidTimestamp(ev.created_at, nowSec, this.retentionSec)) return;
 
-    // Update relay cursor tracking
+    const id = ev.id.toLowerCase();
+    const pubkey = ev.pubkey.toLowerCase();
+
+    // Update relay cursor tracking and mark this relay dirty for the next batched flush
     const prevNew = this.relayNewestTs.get(relayUrl);
     if (prevNew === undefined || ev.created_at > prevNew) {
       this.relayNewestTs.set(relayUrl, ev.created_at);
@@ -285,8 +286,44 @@ export class ServerIngestor {
       this.relayOldestTs.set(relayUrl, ev.created_at);
     }
     this.relayFetchedCount.set(relayUrl, (this.relayFetchedCount.get(relayUrl) ?? 0) + 1);
+    this.dirtyCursorRelays.add(relayUrl);
 
     const bucketTs = Math.floor(nowSec / 300) * 300;
+
+    // Fast in-memory deduplication across relays (avoids redundant SQLite UPDATEs & double-counted stats)
+    if (this.seenEventIds.has(id)) {
+      const ringItem = this.isolatedRing.get(id);
+      if (ringItem && !ringItem.relays.includes(relayUrl)) {
+        ringItem.relays.push(relayUrl);
+      }
+      this.pendingStats.push({
+        bucket_ts: bucketTs,
+        total_received: 0,
+        machine_dropped: 0,
+        isolated_count: 0,
+        reply_count: 0,
+        quote_count: 0,
+        duplicate_skipped: 1,
+      });
+      this.scheduleFlush();
+      return;
+    }
+    this.rememberSeenEvent(id);
+
+    // Physical size cap: protect SQLite and FTS5 trigram from huge non-conversational dumps
+    if (ev.content.length > MAX_EVENT_CONTENT_CHARS) {
+      this.pendingStats.push({
+        bucket_ts: bucketTs,
+        total_received: 1,
+        machine_dropped: 0,
+        isolated_count: 0,
+        reply_count: 0,
+        quote_count: 0,
+        oversized_dropped: 1,
+      });
+      this.scheduleFlush();
+      return;
+    }
 
     // Protocol hygiene: drop only non-human machine payloads
     if (isMachinePayload(ev.content)) {
@@ -302,9 +339,14 @@ export class ServerIngestor {
       return;
     }
 
-    this.rememberAuthor(ev.id, ev.pubkey);
+    this.rememberAuthor(id, pubkey);
 
-    const extracted = extractReferences(ev, this.knownEventAuthors);
+    const normalizedRaw: RawNostrEvent = {
+      ...ev,
+      id,
+      pubkey,
+    };
+    const extracted = extractReferences(normalizedRaw, this.knownEventAuthors);
     for (const edge of extracted.edges) {
       if (!edge.dst_pubkey) {
         const resolved = this.lookupAuthor(edge.dst_event_id);
@@ -316,8 +358,8 @@ export class ServerIngestor {
     const isIsolated: 0 | 1 = extracted.edges.length === 0 ? 1 : 0;
 
     const storedEvent: StoredEvent = {
-      id: ev.id,
-      pubkey: ev.pubkey,
+      id,
+      pubkey,
       created_at: ev.created_at,
       content: ev.content,
       clean_len: computeCleanLength(ev.content),
@@ -340,13 +382,12 @@ export class ServerIngestor {
     });
 
     if (isIsolated === 1) {
-      // Keep isolated posts in bounded memory ring buffer to spare SQLite & SSD writes
       this.putIsolatedRing(storedEvent);
       this.scheduleFlush();
       return;
     }
 
-    // If this event references a parent still in the isolated ring buffer, promote that parent to SQLite
+    // Promote any referenced parent still held in the isolated ring buffer
     for (const edge of extracted.edges) {
       const parent = this.isolatedRing.get(edge.dst_event_id);
       if (parent) {
@@ -363,7 +404,7 @@ export class ServerIngestor {
     for (const edge of extracted.edges) {
       this.pendingEdges.push(edge);
     }
-    for (const tag of extracted.hashtags) {
+    for (const tag of extracted.hashtags.slice(0, MAX_EVENT_HASHTAGS)) {
       this.pendingHashtags.push(tag);
     }
 
@@ -397,12 +438,21 @@ export class ServerIngestor {
     }
   }
 
+  private rememberSeenEvent(eventId: string): void {
+    this.seenEventIds.add(eventId);
+    if (this.seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+      const oldestKey = this.seenEventIds.values().next().value;
+      if (oldestKey !== undefined) {
+        this.seenEventIds.delete(oldestKey);
+      }
+    }
+  }
+
   private putIsolatedRing(ev: StoredEvent): void {
     const existing = this.isolatedRing.get(ev.id);
     if (existing) {
       const merged = new Set([...existing.relays, ...ev.relays]);
       existing.relays = Array.from(merged);
-      // Refresh recency
       this.isolatedRing.delete(ev.id);
       this.isolatedRing.set(ev.id, existing);
       return;
@@ -435,49 +485,43 @@ export class ServerIngestor {
     const hashtags = this.pendingHashtags.splice(0, this.pendingHashtags.length);
     const stats = this.pendingStats.splice(0, this.pendingStats.length);
 
-    if (events.length > 0 || edges.length > 0 || hashtags.length > 0 || stats.length > 0) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const dirtyCursors: RelayCursor[] = [];
+    for (const url of this.dirtyCursorRelays) {
+      const fetched = this.relayFetchedCount.get(url);
+      if (fetched !== undefined && fetched > 0) {
+        dirtyCursors.push({
+          relay_url: url,
+          newest_ts: this.relayNewestTs.get(url) ?? null,
+          oldest_ts: this.relayOldestTs.get(url) ?? null,
+          total_fetched: fetched,
+          updated_at: nowSec,
+        });
+      }
+    }
+    this.dirtyCursorRelays.clear();
+
+    if (
+      events.length > 0 ||
+      edges.length > 0 ||
+      hashtags.length > 0 ||
+      stats.length > 0 ||
+      dirtyCursors.length > 0
+    ) {
       try {
-        this.repo.upsertNormalizedBatch(events, edges, hashtags, stats);
-        this.lastFlushAt = Math.floor(Date.now() / 1000);
+        const res = this.repo.upsertNormalizedBatch(
+          events,
+          edges,
+          hashtags,
+          stats,
+          dirtyCursors,
+        );
+        this.lastFlushAt = nowSec;
+        if (res.newEvents > 0 || res.newEdges > 0 || res.patchedEdgeTargets > 0) {
+          this.ingestSeq += 1;
+        }
       } catch (err) {
         console.error('[ingestor] Failed to flush batch to SQLite:', err);
-      }
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    for (const cfg of this.configs) {
-      const fetched = this.relayFetchedCount.get(cfg.url);
-      if (fetched !== undefined && fetched > 0) {
-        try {
-          this.repo.upsertRelayCursor({
-            relay_url: cfg.url,
-            newest_ts: this.relayNewestTs.get(cfg.url) ?? null,
-            oldest_ts: this.relayOldestTs.get(cfg.url) ?? null,
-            total_fetched: fetched,
-            updated_at: nowSec,
-          });
-        } catch (err) {
-          console.error('[ingestor] Failed to persist relay cursor:', err);
-        }
-      }
-    }
-  }
-
-  private checkSilentRelays(): void {
-    if (!this.running || this.bootstrapping) return;
-    const nowMs = Date.now();
-    for (const cfg of this.configs) {
-      if (!cfg.enabled) continue;
-      const client = this.clients.get(cfg.url);
-      if (!client) continue;
-      const status = client.getStatus();
-      if (status.state !== 'open' || status.lastMessageAt === null) continue;
-      const limitMs = cfg.region === 'jp' ? SILENT_TIMEOUT_JP_MS : SILENT_TIMEOUT_GLOBAL_MS;
-      if (nowMs - status.lastMessageAt > limitMs) {
-        console.warn(
-          `[watchdog] Relay ${cfg.label} silent for ${Math.round((nowMs - status.lastMessageAt) / 1000)}s; reconnecting...`,
-        );
-        client.forceReconnect();
       }
     }
   }
@@ -489,6 +533,7 @@ export class ServerIngestor {
       this.lastPruneAt = nowSec;
       this.lastPruneResult = result;
       if (result.prunedEvents > 0 || result.prunedEdges > 0) {
+        this.ingestSeq += 1;
         console.log(
           `[pruner] Pruned >${this.retentionDays}d data: events=${result.prunedEvents}, edges=${result.prunedEdges}, hashtags=${result.prunedHashtags}`,
         );

@@ -347,11 +347,75 @@ describe('SqliteEventRepository (M1.1)', () => {
     expect(pruned.prunedEvents).toBe(1);
     expect(repo.searchEventIdsByTerms(['クライアント'], 0)).toEqual([eRecent]);
 
+    // External-content FTS5 integrity check must pass cleanly after insert + prune
+    expect(() => repo.verifyFtsIntegrity()).not.toThrow();
+
     const ftsRemaining = (
       repo._getRawDbForTest().prepare('SELECT COUNT(*) AS cnt FROM events_fts').get() as {
         cnt: number;
       }
     ).cnt;
     expect(ftsRemaining).toBe(2);
+  });
+
+  it('separates stream span from ancient backfilled parents and computes reply delays in SQL', () => {
+    const repo = createRepo();
+    const now = 1_760_000_000;
+    const day = 86400;
+    const oldParent = hex('oldp');
+    const recentA = hex('reca');
+    const recentB = hex('recb');
+    const au1 = hex('au01');
+    const au2 = hex('au02');
+
+    repo.upsertNormalizedBatch(
+      [
+        makeEvent(oldParent, au1, now - 500 * day, 'Ancient backfilled root', { is_backfill: 1 }),
+        makeEvent(recentA, au1, now - 200, 'Fresh stream post', { is_backfill: 0 }),
+        makeEvent(recentB, au2, now - 140, 'Reply 60 seconds later', { is_backfill: 0 }),
+      ],
+      [
+        makeEdge(recentB, recentA, au2, au1, 'reply', now - 140),
+        makeEdge(recentB, recentA, au2, au1, 'root', now - 140),
+        makeEdge(recentA, oldParent, au1, au1, 'quote', now - 200),
+      ],
+      [],
+      [
+        {
+          bucket_ts: Math.floor((now - 140) / 300) * 300,
+          total_received: 5,
+          machine_dropped: 1,
+          isolated_count: 1,
+          reply_count: 2,
+          quote_count: 1,
+          duplicate_skipped: 3,
+          oversized_dropped: 1,
+        },
+      ],
+      [
+        {
+          relay_url: 'wss://nos.lol',
+          newest_ts: now - 140,
+          oldest_ts: now - 200,
+          total_fetched: 2,
+          updated_at: now,
+        },
+      ],
+    );
+
+    const summary = repo.getStorageSummary(now);
+    expect(summary.streamEvents).toBe(2);
+    expect(summary.backfillEvents).toBe(1);
+    expect(summary.streamEarliestTs).toBe(now - 200);
+    expect(summary.earliestTs).toBe(now - 200);
+    expect(summary.recent1h.duplicateSkipped).toBe(3);
+    expect(summary.recent1h.oversizedDropped).toBe(1);
+    expect(repo.getRelayCursor('wss://nos.lol')?.total_fetched).toBe(2);
+
+    const agg = repo.getAuthorPairAggregates();
+    expect(agg.earliestTs).toBe(now - 200);
+    expect(agg.latestTs).toBe(now - 140);
+    expect(agg.replyDelaysByAuthor.get(au2)).toEqual([60]);
+    expect(() => repo.verifyFtsIntegrity()).not.toThrow();
   });
 });

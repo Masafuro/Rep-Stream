@@ -7,9 +7,9 @@ import type {
   StoredHashtag,
   StoredProfile,
 } from '../src/core/types';
-import type { RelayClient } from '../src/nostr/relayClient';
 import type { EventRepository } from './db/repository';
-import type { ServerIngestor } from './ingestor';
+import { MAX_EVENT_CONTENT_CHARS, MAX_EVENT_HASHTAGS, type ServerIngestor } from './ingestor';
+import type { RelayConnection } from './relay/relayConnection';
 import type { ServerScorer } from './scorer';
 
 const MAX_BATCH_SIZE = 50;
@@ -41,6 +41,7 @@ export class ServerBackfiller {
   private timer: ReturnType<typeof setInterval> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private runningCycle = false;
+  private backfillSeq = 0;
 
   constructor(options: {
     repo: EventRepository;
@@ -50,6 +51,16 @@ export class ServerBackfiller {
     this.repo = options.repo;
     this.ingestor = options.ingestor;
     this.scorer = options.scorer;
+  }
+
+  getBackfillSeq(): number {
+    return this.backfillSeq;
+  }
+
+  hasHealthyRelays(): boolean {
+    const enabledCount = this.ingestor.getRelayPool().getEnabledCount();
+    if (enabledCount === 0) return true; // test / offline mode
+    return this.ingestor.getOpenConnections().length > 0;
   }
 
   start(): void {
@@ -84,7 +95,7 @@ export class ServerBackfiller {
         this.backfillProfiles(candidates.pubkeys.slice(0, MAX_BATCH_SIZE)),
       ]);
       if (foundEvents > 0) {
-        void this.scorer.scheduleCompute('short');
+        void this.scorer.scheduleCompute('short', true);
       } else if (foundProfiles > 0) {
         this.scorer.refreshProfiles();
       }
@@ -118,10 +129,14 @@ export class ServerBackfiller {
         for (const ev of list) {
           if (!ev || ev.kind !== 1 || !isHex64(ev.id) || !isHex64(ev.pubkey)) continue;
           if (typeof ev.content !== 'string' || !Array.isArray(ev.tags)) continue;
+          if (ev.content.length > MAX_EVENT_CONTENT_CHARS) continue;
           const id = ev.id.toLowerCase();
           const cur = foundById.get(id);
           if (!cur) {
-            foundById.set(id, { raw: { ...ev, id, pubkey: ev.pubkey.toLowerCase() }, relays: new Set([client.url]) });
+            foundById.set(id, {
+              raw: { ...ev, id, pubkey: ev.pubkey.toLowerCase() },
+              relays: new Set([client.url]),
+            });
           } else {
             cur.relays.add(client.url);
           }
@@ -153,7 +168,7 @@ export class ServerBackfiller {
         }
         edgesToStore.push(edge);
       }
-      for (const tag of extracted.hashtags) {
+      for (const tag of extracted.hashtags.slice(0, MAX_EVENT_HASHTAGS)) {
         hashtagsToStore.push(tag);
       }
       eventsToStore.push({
@@ -173,6 +188,9 @@ export class ServerBackfiller {
     }
 
     const res = this.repo.upsertNormalizedBatch(eventsToStore, edgesToStore, hashtagsToStore, []);
+    if (res.newEvents > 0 || res.newEdges > 0 || res.patchedEdgeTargets > 0) {
+      this.backfillSeq += 1;
+    }
     return res.newEvents;
   }
 
@@ -227,9 +245,7 @@ export class ServerBackfiller {
     return this.repo.upsertProfiles(profiles);
   }
 
-  private getHealthyClients(): RelayClient[] {
-    return this.ingestor
-      .getClients()
-      .filter((c) => c.getStatus().state === 'open');
+  private getHealthyClients(): RelayConnection[] {
+    return this.ingestor.getOpenConnections();
   }
 }

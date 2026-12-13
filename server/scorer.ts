@@ -31,8 +31,8 @@ export { resolveDefaultParams };
 
 const QUERY_CACHE_TTL_MS = 15_000;
 const QUERY_CACHE_MAX_ENTRIES = 100;
-const SHORT_INTERVAL_MS = 150_000; // 2.5 minutes for 24h/72h
-const FULL_INTERVAL_MS = 600_000; // 10 minutes for 14d PageRank + 7d/14d
+const DEFAULT_TICK_INTERVAL_MS = 120_000; // 2 minutes serial tick
+const DEFAULT_FULL_MIN_INTERVAL_MS = 600_000; // 10 minutes between full PageRank recomputes
 
 export interface FrontQueryOptions {
   window: TimeWindow;
@@ -51,6 +51,7 @@ export interface FrontQueryResponse {
     totalEvents: number;
     totalEdges: number;
     totalAuthors: number;
+    graphAuthors: number;
     earliestTs: number | null;
     latestTs: number | null;
     computeMs: number;
@@ -75,7 +76,9 @@ export interface ScorerStatus {
   cachedEvents: number;
   cachedEdges: number;
   cachedAuthors: number;
+  graphAuthors: number;
   cachedFronts: number;
+  skippedIdleTicks: number;
 }
 
 interface CachedQueryEntry {
@@ -86,8 +89,7 @@ interface CachedQueryEntry {
 function resolveWorkerScriptPath(): string | null {
   try {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    const candidate = path.join(currentDir, 'scorerWorker.js');
-    return candidate;
+    return path.join(currentDir, 'scorerWorker.js');
   } catch {
     return null;
   }
@@ -96,8 +98,9 @@ function resolveWorkerScriptPath(): string | null {
 export class ServerScorer {
   private readonly repo: EventRepository;
   private readonly dbPath: string | null;
-  private readonly shortIntervalMs: number;
-  private readonly fullIntervalMs: number;
+  private readonly tickIntervalMs: number;
+  private readonly fullMinIntervalMs: number;
+  private readonly getChangeSeq?: () => number;
 
   private authorMetrics = new Map<string, AuthorMetrics>();
   private totalEvents = 0;
@@ -108,14 +111,16 @@ export class ServerScorer {
   private lastComputeMs = 0;
   private lastScope: 'short' | 'full' | null = null;
   private workerEnabled = false;
+  private skippedIdleTicks = 0;
+  private lastComputedSeq: number | null = null;
+  private lastFullAtMs = 0;
 
   private presetCache = new Map<string, FrontSummary[]>();
   private frontById = new Map<string, FrontSummary>();
   private eventIdToFrontId = new Map<string, string>();
   private queryCache = new Map<string, CachedQueryEntry>();
 
-  private shortTimer: ReturnType<typeof setInterval> | null = null;
-  private fullTimer: ReturnType<typeof setInterval> | null = null;
+  private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private activeWorker: Worker | null = null;
   private computing = false;
@@ -124,33 +129,30 @@ export class ServerScorer {
   constructor(options: {
     repo: EventRepository;
     dbPath?: string;
-    shortIntervalMs?: number;
-    fullIntervalMs?: number;
+    tickIntervalMs?: number;
+    fullMinIntervalMs?: number;
+    getChangeSeq?: () => number;
   }) {
     this.repo = options.repo;
     this.dbPath = options.dbPath && options.dbPath !== ':memory:' ? options.dbPath : null;
-    this.shortIntervalMs = options.shortIntervalMs ?? SHORT_INTERVAL_MS;
-    this.fullIntervalMs = options.fullIntervalMs ?? FULL_INTERVAL_MS;
+    this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
+    this.fullMinIntervalMs = options.fullMinIntervalMs ?? DEFAULT_FULL_MIN_INTERVAL_MS;
+    this.getChangeSeq = options.getChangeSeq;
   }
 
   start(): void {
-    if (this.shortTimer !== null) return;
+    if (this.loopTimer !== null || this.initialTimer !== null) return;
     this.stopped = false;
 
-    // Warm immediately for already-persisted data, then refresh once after relay bootstrap
-    void this.scheduleCompute('full');
+    // Warm immediately for already-persisted data, then run one post-bootstrap refresh, then enter single serial loop
+    void this.scheduleCompute('full', true);
     this.initialTimer = setTimeout(() => {
       this.initialTimer = null;
-      void this.scheduleCompute('full');
+      if (this.stopped) return;
+      void this.runScheduledTick(true).finally(() => {
+        this.scheduleNextTick();
+      });
     }, 8_000);
-
-    this.shortTimer = setInterval(() => {
-      void this.scheduleCompute('short');
-    }, this.shortIntervalMs);
-
-    this.fullTimer = setInterval(() => {
-      void this.scheduleCompute('full');
-    }, this.fullIntervalMs);
   }
 
   stop(): void {
@@ -159,13 +161,9 @@ export class ServerScorer {
       clearTimeout(this.initialTimer);
       this.initialTimer = null;
     }
-    if (this.shortTimer !== null) {
-      clearInterval(this.shortTimer);
-      this.shortTimer = null;
-    }
-    if (this.fullTimer !== null) {
-      clearInterval(this.fullTimer);
-      this.fullTimer = null;
+    if (this.loopTimer !== null) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
     }
     if (this.activeWorker) {
       void this.activeWorker.terminate();
@@ -182,22 +180,64 @@ export class ServerScorer {
       cachedEvents: this.totalEvents,
       cachedEdges: this.totalEdges,
       cachedAuthors: this.authorMetrics.size,
+      graphAuthors: this.authorMetrics.size,
       cachedFronts: this.frontById.size,
+      skippedIdleTicks: this.skippedIdleTicks,
     };
+  }
+
+  /**
+   * Single serial scheduler tick: skips completely when no new events/edges arrived since last run.
+   */
+  async runScheduledTick(forceFull = false): Promise<boolean> {
+    if (this.stopped) return false;
+
+    const currentSeq = this.getChangeSeq ? this.getChangeSeq() : null;
+    if (!forceFull && currentSeq !== null && this.lastComputedSeq !== null && currentSeq === this.lastComputedSeq) {
+      this.skippedIdleTicks += 1;
+      return false;
+    }
+
+    const nowMs = Date.now();
+    const shouldRunFull =
+      forceFull ||
+      this.lastFullAtMs === 0 ||
+      nowMs - this.lastFullAtMs >= this.fullMinIntervalMs;
+
+    await this.scheduleCompute(shouldRunFull ? 'full' : 'short', false);
+    return true;
+  }
+
+  private scheduleNextTick(): void {
+    if (this.stopped || this.loopTimer !== null) return;
+    this.loopTimer = setTimeout(() => {
+      this.loopTimer = null;
+      if (this.stopped) return;
+      void this.runScheduledTick(false).finally(() => {
+        this.scheduleNextTick();
+      });
+    }, this.tickIntervalMs);
   }
 
   /** Synchronous recompute (used directly by tests and inline fallback) */
   recompute(scope: 'short' | 'full' = 'full'): void {
+    const seqBefore = this.getChangeSeq ? this.getChangeSeq() : null;
     const snap = computeScorerSnapshot(this.repo, {
       scope,
       existingAuthorMetrics: this.authorMetrics,
     });
-    this.applySnapshot(snap);
+    this.applySnapshot(snap, seqBefore);
   }
 
   /** Offload heavy snapshot recomputation to worker_threads when running from built JS + file DB */
-  async scheduleCompute(scope: 'short' | 'full'): Promise<void> {
+  async scheduleCompute(scope: 'short' | 'full', force = false): Promise<void> {
     if (this.stopped || this.computing) return;
+    const seqBefore = this.getChangeSeq ? this.getChangeSeq() : null;
+    if (!force && seqBefore !== null && this.lastComputedSeq !== null && seqBefore === this.lastComputedSeq) {
+      this.skippedIdleTicks += 1;
+      return;
+    }
+
     this.computing = true;
 
     try {
@@ -207,11 +247,10 @@ export class ServerScorer {
           const snap = await this.runInWorker(workerScript, this.dbPath, scope);
           this.workerEnabled = true;
           if (!this.stopped) {
-            this.applySnapshot(snap);
+            this.applySnapshot(snap, seqBefore);
           }
           return;
         } catch (err) {
-          // Graceful fallback to inline lightweight compute (e.g. during tsx dev or unit tests)
           this.workerEnabled = false;
           if (process.env.NODE_ENV === 'production') {
             console.warn('[scorer] Worker thread failed, falling back to inline compute:', err);
@@ -220,7 +259,11 @@ export class ServerScorer {
       }
 
       if (!this.stopped) {
-        this.recompute(scope);
+        const snap = computeScorerSnapshot(this.repo, {
+          scope,
+          existingAuthorMetrics: this.authorMetrics,
+        });
+        this.applySnapshot(snap, seqBefore);
       }
     } finally {
       this.computing = false;
@@ -253,12 +296,15 @@ export class ServerScorer {
         fn();
       };
 
-      worker.once('message', (msg: { ok: true; snapshot: ComputedSnapshot } | { ok: false; error: string }) => {
-        finish(() => {
-          if (msg.ok) resolve(msg.snapshot);
-          else reject(new Error(msg.error));
-        });
-      });
+      worker.once(
+        'message',
+        (msg: { ok: true; snapshot: ComputedSnapshot } | { ok: false; error: string }) => {
+          finish(() => {
+            if (msg.ok) resolve(msg.snapshot);
+            else reject(new Error(msg.error));
+          });
+        },
+      );
 
       worker.once('error', (err) => {
         finish(() => reject(err));
@@ -272,7 +318,7 @@ export class ServerScorer {
     });
   }
 
-  private applySnapshot(snap: ComputedSnapshot): void {
+  private applySnapshot(snap: ComputedSnapshot, seqAtStart: number | null): void {
     if (snap.authorMetrics) {
       const nextAuthors = new Map<string, AuthorMetrics>();
       for (const m of snap.authorMetrics) {
@@ -290,7 +336,6 @@ export class ServerScorer {
       this.presetCache.set(key, list);
     }
 
-    // Rebuild lightweight frontId -> FrontSummary lookup from active presets
     const nextFrontById = new Map<string, FrontSummary>();
     const nextEventToFront = new Map<string, string>();
     const orderedKeys = Array.from(this.presetCache.keys()).sort((a, b) => {
@@ -316,6 +361,12 @@ export class ServerScorer {
     this.computedAt = snap.computedAt;
     this.lastComputeMs = snap.computeMs;
     this.lastScope = snap.scope;
+    if (snap.scope === 'full') {
+      this.lastFullAtMs = Date.now();
+    }
+    if (seqAtStart !== null) {
+      this.lastComputedSeq = seqAtStart;
+    }
     this.queryCache.clear();
   }
 
@@ -359,6 +410,7 @@ export class ServerScorer {
           totalEvents: this.totalEvents,
           totalEdges: this.totalEdges,
           totalAuthors: this.authorMetrics.size,
+          graphAuthors: this.authorMetrics.size,
           earliestTs: this.earliestTs,
           latestTs: this.latestTs,
           computeMs: Math.round(performance.now() - t0),
@@ -367,7 +419,6 @@ export class ServerScorer {
       };
     }
 
-    // Secondary short-TTL cache
     const cacheKey = JSON.stringify({
       w: options.window,
       r: options.region,
@@ -382,7 +433,7 @@ export class ServerScorer {
       return cached.value;
     }
 
-    const referenceTs = this.latestTs ?? nowSec;
+    const referenceTs = nowSec;
     const windowSec = WINDOW_SECONDS[options.window];
     const minTs = windowSec !== null ? Math.max(0, referenceTs - windowSec) : 0;
 
@@ -397,7 +448,11 @@ export class ServerScorer {
           ? Math.max(1, Math.min(14, Math.ceil((agg.latestTs - agg.earliestTs) / 86400)))
           : 1;
       metricsMap = computeAuthorMetricsFromAggregates(
-        { pairs: agg.pairs, postCountByAuthor: agg.postCountByAuthor },
+        {
+          pairs: agg.pairs,
+          postCountByAuthor: agg.postCountByAuthor,
+          replyDelaysByAuthor: agg.replyDelaysByAuthor,
+        },
         options.params,
         nowSec,
         windowDays,
@@ -407,8 +462,6 @@ export class ServerScorer {
     let fronts: FrontSummary[];
 
     if (trimmedQuery.length > 0) {
-      // Scalable FTS5 search path: find matching event IDs in SQLite in milliseconds,
-      // expand 2 hops to recover complete threads, then score only that tiny subgraph.
       const terms = parseSearchTerms(trimmedQuery);
       const seedIds = this.repo.searchEventIdsByTerms(terms, minTs, 600);
       if (seedIds.length === 0) {
@@ -457,7 +510,6 @@ export class ServerScorer {
         });
       }
     } else {
-      // Custom window/model/params without search query: load lightweight window slice only
       const lightEvents = this.repo.getLightweightEventsSince(minTs);
       const lightEdges = this.repo.getEdgesSince(minTs);
       fronts = extractFronts(lightEvents, lightEdges, metricsMap, {
@@ -479,6 +531,7 @@ export class ServerScorer {
         totalEvents: this.totalEvents,
         totalEdges: this.totalEdges,
         totalAuthors: metricsMap.size,
+        graphAuthors: metricsMap.size,
         earliestTs: this.earliestTs,
         latestTs: this.latestTs,
         computeMs: Math.round(performance.now() - t0),

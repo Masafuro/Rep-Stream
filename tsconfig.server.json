@@ -15,7 +15,6 @@
   "include": [
     "server",
     "src/core",
-    "src/config/relays.ts",
-    "src/nostr/relayClient.ts"
+    "src/config/relays.ts"
   ]
 }

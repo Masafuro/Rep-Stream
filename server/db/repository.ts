@@ -18,6 +18,18 @@ export interface StatDelta {
   isolated_count: number;
   reply_count: number;
   quote_count: number;
+  duplicate_skipped?: number;
+  oversized_dropped?: number;
+}
+
+export interface StatWindowSummary {
+  totalReceived: number;
+  machineDropped: number;
+  isolatedCount: number;
+  replyCount: number;
+  quoteCount: number;
+  duplicateSkipped: number;
+  oversizedDropped: number;
 }
 
 export interface UpsertBatchResult {
@@ -36,26 +48,31 @@ export interface PruneResult {
 
 export interface StorageSummary {
   totalEvents: number;
+  streamEvents: number;
+  backfillEvents: number;
   totalEdges: number;
+  streamAuthors: number;
   totalAuthors: number;
   totalProfiles: number;
+  streamEarliestTs: number | null;
+  streamLatestTs: number | null;
   earliestTs: number | null;
   latestTs: number | null;
+  dbMainBytes: number;
+  dbWalBytes: number;
+  dbShmBytes: number;
   dbSizeBytes: number;
-  recent1h: {
-    totalReceived: number;
-    machineDropped: number;
-    isolatedCount: number;
-    replyCount: number;
-    quoteCount: number;
-  };
-  recent24h: {
-    totalReceived: number;
-    machineDropped: number;
-    isolatedCount: number;
-    replyCount: number;
-    quoteCount: number;
-  };
+  recent30mReceived: number;
+  recent1h: StatWindowSummary;
+  recent24h: StatWindowSummary;
+}
+
+export interface AuthorGraphAggregates {
+  pairs: AuthorPairAggregate[];
+  postCountByAuthor: Map<string, number>;
+  replyDelaysByAuthor: Map<string, number[]>;
+  earliestTs: number | null;
+  latestTs: number | null;
 }
 
 /**
@@ -68,6 +85,7 @@ export interface EventRepository {
     edges: StoredEdge[],
     hashtags: StoredHashtag[],
     statDeltas: StatDelta[],
+    relayCursors?: RelayCursor[],
   ): UpsertBatchResult;
 
   pruneExpired(nowSec: number, retentionDays: number): PruneResult;
@@ -82,12 +100,7 @@ export interface EventRepository {
   getAllEdges(): StoredEdge[];
   getAllHashtags(): StoredHashtag[];
   getAllProfiles(): StoredProfile[];
-  getAuthorPairAggregates(): {
-    pairs: AuthorPairAggregate[];
-    postCountByAuthor: Map<string, number>;
-    earliestTs: number | null;
-    latestTs: number | null;
-  };
+  getAuthorPairAggregates(): AuthorGraphAggregates;
   getLightweightEventsSince(minTs: number): StoredEvent[];
   getEdgesSince(minTs: number): StoredEdge[];
   searchEventIdsByTerms(terms: string[], minTs: number, limit?: number): string[];

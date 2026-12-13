@@ -10,22 +10,42 @@ import type {
   TrendingTerm,
 } from '../core/types';
 import type { RelayRegion } from '../config/relays';
-import type { RelayConnectionState } from '../nostr/relayClient';
+
+export type ServerRelayState = 'idle' | 'connecting' | 'open' | 'backoff' | 'closed';
+export type ServiceHealth = 'healthy' | 'degraded' | 'down';
 
 export interface ServerRelayStatus {
   url: string;
   label: string;
   region: RelayRegion;
   enabled: boolean;
-  state: RelayConnectionState;
+  state: ServerRelayState;
   receivedCount: number;
   lastError: string | null;
   lastMessageAt: number | null;
+  lastConnectedAt: number | null;
+  stateChangedAt: number;
+  nextReconnectAt: number | null;
+  consecutiveErrors: number;
+  reconnectCount: number;
+}
+
+export interface ServerStatWindow {
+  totalReceived: number;
+  machineDropped: number;
+  isolatedCount: number;
+  replyCount: number;
+  quoteCount: number;
+  duplicateSkipped: number;
+  oversizedDropped: number;
+  machineDropRatePct: number;
+  isolatedRatePct: number;
 }
 
 export interface ServerStatusResponse {
   service: string;
   phase: string;
+  health: ServiceHealth;
   nowTs: number;
   uptimeSec: number;
   policy: {
@@ -35,20 +55,31 @@ export interface ServerStatusResponse {
   };
   storage: {
     totalEvents: number;
+    streamEvents: number;
+    backfillEvents: number;
     totalEdges: number;
+    streamAuthors: number;
     totalAuthors: number;
     totalProfiles: number;
+    streamEarliestTs: number | null;
+    streamLatestTs: number | null;
     earliestTs: number | null;
     latestTs: number | null;
+    dbMainMb: number;
+    dbWalMb: number;
     dbSizeMb: number;
   };
-  scorer?: {
+  scorer: {
     computedAt: number | null;
     lastComputeMs: number;
+    lastScope: 'short' | 'full' | null;
+    workerEnabled: boolean;
     cachedEvents: number;
     cachedEdges: number;
     cachedAuthors: number;
+    graphAuthors: number;
     cachedFronts: number;
+    skippedIdleTicks: number;
   };
   ingest: {
     running: boolean;
@@ -56,26 +87,11 @@ export interface ServerStatusResponse {
     isolatedBufferCount: number;
     isolatedBufferCapacity: number;
     promotedFromIsolatedCount: number;
+    ingestSeq: number;
     lastFlushAt: number | null;
     lastPruneAt: number | null;
-    recent1h: {
-      totalReceived: number;
-      machineDropped: number;
-      isolatedCount: number;
-      replyCount: number;
-      quoteCount: number;
-      machineDropRatePct: number;
-      isolatedRatePct: number;
-    };
-    recent24h: {
-      totalReceived: number;
-      machineDropped: number;
-      isolatedCount: number;
-      replyCount: number;
-      quoteCount: number;
-      machineDropRatePct: number;
-      isolatedRatePct: number;
-    };
+    recent1h: ServerStatWindow;
+    recent24h: ServerStatWindow;
   };
   relays: ServerRelayStatus[];
 }
@@ -88,6 +104,7 @@ export interface ServerFrontsResponse {
     totalEvents: number;
     totalEdges: number;
     totalAuthors: number;
+    graphAuthors: number;
     earliestTs: number | null;
     latestTs: number | null;
     computeMs: number;
@@ -109,23 +126,19 @@ export interface ServerBackfillResponse extends ServerFrontDetailResponse {
   foundProfiles: number;
 }
 
-export async function probeServerStatus(): Promise<ServerStatusResponse | null> {
-  try {
-    const res = await fetch('/api/status', {
-      headers: { Accept: 'application/json' },
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) return null;
-    const data = (await res.json()) as Partial<ServerStatusResponse>;
-    if (data.service !== 'repstream' || !data.storage || !Array.isArray(data.relays)) {
-      return null;
-    }
-    return data as ServerStatusResponse;
-  } catch {
-    return null;
+export async function fetchServerStatus(): Promise<ServerStatusResponse> {
+  const res = await fetch('/api/status', {
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(`Status API error (${res.status})`);
   }
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
+    throw new Error('Invalid response from status API');
+  }
+  return (await res.json()) as ServerStatusResponse;
 }
 
 export async function fetchServerFronts(params: {
@@ -167,12 +180,22 @@ export async function fetchServerFrontDetail(frontId: string): Promise<ServerFro
 
 export async function triggerServerBackfill(
   frontId: string,
-): Promise<{ status: 'ok'; data: ServerBackfillResponse } | { status: 'cooldown'; message: string }> {
+): Promise<
+  | { status: 'ok'; data: ServerBackfillResponse }
+  | { status: 'cooldown'; message: string }
+  | { status: 'unavailable'; message: string }
+> {
   const res = await fetch(`/api/fronts/${encodeURIComponent(frontId)}/backfill`, {
     method: 'POST',
     headers: { Accept: 'application/json' },
     cache: 'no-store',
   });
+  if (res.status === 503) {
+    return {
+      status: 'unavailable',
+      message: '現在サーバーのリレー接続が切断中のため補完できません。復旧後に再試行してください。',
+    };
+  }
   if (res.status === 429) {
     const body = (await res.json().catch(() => ({}))) as {
       retryAfterSec?: number;

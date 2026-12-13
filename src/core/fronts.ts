@@ -507,3 +507,365 @@ export function extractFronts(
   const limit = options.limit ?? 50;
   return fronts.slice(0, limit);
 }
+
+export interface ExtractFrontsForRegionsOptions {
+  window: TimeWindow;
+  regions: RegionFilter[];
+  model: ModelId;
+  paramsForRegion: (region: RegionFilter) => MathParams;
+  limit?: number;
+  referenceTs?: number;
+}
+
+/**
+ * Single-pass multi-region extraction for a given time window:
+ * Runs collapseEventPairEdges + UnionFind + battle geometry ONCE per window,
+ * then projects region-specific S_discourse (sub_threshold) and filters into each region bucket.
+ */
+export function extractFrontsForRegions(
+  allEvents: StoredEvent[],
+  allEdges: StoredEdge[],
+  authorMetrics: Map<string, AuthorMetrics>,
+  options: ExtractFrontsForRegionsOptions,
+): Record<RegionFilter, FrontSummary[]> {
+  const result: Record<RegionFilter, FrontSummary[]> = {
+    all: [],
+    jp: [],
+    global: [],
+  };
+  if (allEvents.length === 0 || options.regions.length === 0) return result;
+
+  // Base params (all graph/battle weights are shared across regions; only sub_threshold varies by region)
+  const baseParams = options.paramsForRegion(options.regions[0]);
+  const limit = options.limit ?? 50;
+
+  const allEventById = new Map<string, StoredEvent>();
+  let latestGlobalTs = 0;
+  for (const ev of allEvents) {
+    allEventById.set(ev.id, ev);
+    if (ev.created_at > latestGlobalTs) latestGlobalTs = ev.created_at;
+  }
+
+  const refTs = options.referenceTs ?? latestGlobalTs;
+  const windowSec = WINDOW_SECONDS[options.window];
+  const minTs = windowSec !== null ? refTs - windowSec : 0;
+
+  const windowEvents = allEvents.filter((ev) => ev.created_at >= minTs);
+  const windowEventById = new Map<string, StoredEvent>();
+  for (const ev of windowEvents) {
+    windowEventById.set(ev.id, ev);
+  }
+
+  const windowEdges = allEdges.filter((e) => e.created_at >= minTs);
+  const collapsedEdges = collapseEventPairEdges(windowEdges, allEventById);
+
+  const uf = new UnionFind();
+  for (const edge of collapsedEdges) {
+    if (!baseParams.quote_merge && !edge.isReply) {
+      uf.find(edge.src_event_id);
+      continue;
+    }
+    uf.union(edge.src_event_id, edge.dst_event_id);
+  }
+
+  const componentEvents = new Map<string, StoredEvent[]>();
+  const componentMissingIds = new Map<string, Set<string>>();
+
+  const addEventToComponent = (ev: StoredEvent) => {
+    const root = uf.find(ev.id);
+    let list = componentEvents.get(root);
+    if (!list) {
+      list = [];
+      componentEvents.set(root, list);
+    }
+    list.push(ev);
+  };
+
+  const activeEventIds = new Set<string>();
+  for (const edge of collapsedEdges) {
+    activeEventIds.add(edge.src_event_id);
+    activeEventIds.add(edge.dst_event_id);
+  }
+
+  for (const id of activeEventIds) {
+    const ev = windowEventById.get(id) ?? allEventById.get(id);
+    if (ev) {
+      addEventToComponent(ev);
+    } else {
+      const root = uf.find(id);
+      let missing = componentMissingIds.get(root);
+      if (!missing) {
+        missing = new Set();
+        componentMissingIds.set(root, missing);
+      }
+      missing.add(id);
+    }
+  }
+
+  const componentEdges = new Map<string, typeof collapsedEdges>();
+  for (const edge of collapsedEdges) {
+    const root = uf.find(edge.src_event_id);
+    let list = componentEdges.get(root);
+    if (!list) {
+      list = [];
+      componentEdges.set(root, list);
+    }
+    list.push(edge);
+  }
+
+  const rawCircularPR =
+    options.model === 'B'
+      ? computeRawCircularPostPR(windowEvents, windowEdges)
+      : new Map<string, number>();
+
+  const regionParams = new Map<RegionFilter, MathParams>();
+  for (const r of options.regions) {
+    regionParams.set(r, options.paramsForRegion(r));
+  }
+
+  const cleanFlat = (s: string, max: number) => {
+    const flat = s.replace(/\s+/g, ' ').trim();
+    return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  };
+
+  for (const [compRoot, evList] of componentEvents.entries()) {
+    const edgeList = componentEdges.get(compRoot) ?? [];
+    if (evList.length < 2 && edgeList.length === 0) continue;
+
+    evList.sort((a, b) => a.created_at - b.created_at);
+
+    const authorPostCounts = new Map<string, number>();
+    const langCounts = new Map<LangCode, number>();
+    let jpCount = 0;
+    let earliestTs = Infinity;
+    let latestTs = 0;
+
+    for (const ev of evList) {
+      authorPostCounts.set(ev.pubkey, (authorPostCounts.get(ev.pubkey) ?? 0) + 1);
+      langCounts.set(ev.lang, (langCounts.get(ev.lang) ?? 0) + 1);
+      if (ev.lang === 'JP') jpCount += 1;
+      if (ev.created_at < earliestTs) earliestTs = ev.created_at;
+      if (ev.created_at > latestTs) latestTs = ev.created_at;
+    }
+
+    const postCount = evList.length;
+    const isJp =
+      jpCount >= 2 ||
+      jpCount / postCount >= 0.25 ||
+      (postCount <= 3 && jpCount >= 1);
+
+    const matchingRegions = options.regions.filter(
+      (r) => r === 'all' || (r === 'jp' ? isJp : !isJp),
+    );
+    if (matchingRegions.length === 0) continue;
+
+    let dominantLang: LangCode = 'OTHER';
+    let maxLangCount = 0;
+    for (const [lang, cnt] of langCounts.entries()) {
+      if (cnt > maxLangCount) {
+        maxLangCount = cnt;
+        dominantLang = lang;
+      }
+    }
+
+    const directedPairCounts = new Map<string, { u: string; v: string; e: number; q: number }>();
+    const directedPairsSet = new Set<string>();
+    let quoteEdgesCount = 0;
+
+    for (const edge of edgeList) {
+      const u = edge.src_pubkey;
+      const v = edge.dst_pubkey;
+      if (!v || u === v) continue;
+
+      const dirKey = `${u}->${v}`;
+      directedPairsSet.add(dirKey);
+      let entry = directedPairCounts.get(dirKey);
+      if (!entry) {
+        entry = { u, v, e: 0, q: 0 };
+        directedPairCounts.set(dirKey, entry);
+      }
+      if (edge.isReply) entry.e += 1;
+      if (edge.isQuote) {
+        entry.q += 1;
+        quoteEdgesCount += 1;
+      }
+    }
+
+    let mRef = 0;
+    for (const { u, e, q } of directedPairCounts.values()) {
+      const repU = authorMetrics.get(u)?.rep_score ?? 0;
+      mRef += Math.log(1 + e + baseParams.beta * q) * repU;
+    }
+
+    let kEntropy = 0;
+    for (const cnt of authorPostCounts.values()) {
+      const r = cnt / postCount;
+      if (r > 0) kEntropy -= r * Math.log(r);
+    }
+    const kEff = Math.exp(kEntropy);
+    const kCombat = Math.pow(Math.max(0, kEff - 1), baseParams.alpha_k);
+
+    const bidirSet = new Set<string>();
+    for (const { u, v } of directedPairCounts.values()) {
+      if (directedPairsSet.has(`${v}->${u}`)) {
+        const undir = u < v ? `${u}|${v}` : `${v}|${u}`;
+        bidirSet.add(undir);
+      }
+    }
+    const bidirPairs = bidirSet.size;
+
+    let hubAuthor = '';
+    let maxAuthorPosts = -1;
+    for (const [pubkey, cnt] of authorPostCounts.entries()) {
+      if (cnt > maxAuthorPosts) {
+        maxAuthorPosts = cnt;
+        hubAuthor = pubkey;
+      }
+    }
+    const nonHubPairsSet = new Set<string>();
+    for (const { u, v } of directedPairCounts.values()) {
+      if (u === hubAuthor || v === hubAuthor) continue;
+      const undir = u < v ? `${u}|${v}` : `${v}|${u}`;
+      nonHubPairsSet.add(undir);
+    }
+    const nonHubPairs = nonHubPairsSet.size;
+
+    const parentsByEvent = new Map<string, Array<{ dstId: string; dstPubkey: string | null }>>();
+    for (const edge of edgeList) {
+      let arr = parentsByEvent.get(edge.src_event_id);
+      if (!arr) {
+        arr = [];
+        parentsByEvent.set(edge.src_event_id, arr);
+      }
+      arr.push({ dstId: edge.dst_event_id, dstPubkey: edge.dst_pubkey });
+    }
+
+    const altDepth = new Map<string, number>();
+    let maxAltDepth = 0;
+    for (const ev of evList) {
+      let best = 0;
+      const parents = parentsByEvent.get(ev.id);
+      if (parents) {
+        for (const p of parents) {
+          if (p.dstId === ev.id) continue;
+          const parentEv = allEventById.get(p.dstId);
+          const parentAuthor = parentEv?.pubkey ?? p.dstPubkey;
+          if (!parentAuthor || parentAuthor === ev.pubkey) continue;
+          if (parentEv && parentEv.created_at > ev.created_at) continue;
+          const parentDepth = altDepth.get(p.dstId) ?? 0;
+          if (parentDepth + 1 > best) best = parentDepth + 1;
+        }
+      }
+      altDepth.set(ev.id, best);
+      if (best > maxAltDepth) maxAltDepth = best;
+    }
+
+    const gBattle =
+      (0.3 +
+        baseParams.gamma_b * bidirPairs +
+        baseParams.gamma_h * nonHubPairs +
+        Math.log(1 + maxAltDepth)) *
+      (1 + baseParams.gamma_q * Math.log(1 + quoteEdgesCount));
+
+    const cleanLens = evList.map((e) => e.clean_len);
+    const medianCleanLen = median(cleanLens);
+
+    let modelB = 0;
+    for (const ev of evList) {
+      modelB += rawCircularPR.get(ev.id) ?? 0;
+    }
+    const modelA = postCount;
+    const modelD = mRef * kCombat * gBattle;
+
+    const inRefCount = new Map<string, number>();
+    for (const edge of edgeList) {
+      inRefCount.set(edge.dst_event_id, (inRefCount.get(edge.dst_event_id) ?? 0) + 1);
+    }
+    let topEvent = evList[0];
+    let bestInRef = -1;
+    for (const ev of evList) {
+      const cnt = inRefCount.get(ev.id) ?? 0;
+      if (cnt > bestInRef) {
+        bestInRef = cnt;
+        topEvent = ev;
+      }
+    }
+
+    const authorPubkeys = Array.from(authorPostCounts.keys()).sort((a, b) => {
+      const ra = authorMetrics.get(a)?.rep_score ?? 0;
+      const rb = authorMetrics.get(b)?.rep_score ?? 0;
+      return rb - ra;
+    });
+
+    const missingIds = Array.from(componentMissingIds.get(compRoot) ?? []);
+
+    let secondaryEvent: StoredEvent | null = null;
+    for (const ev of evList) {
+      if (ev.id === topEvent.id) continue;
+      if (!secondaryEvent || ev.clean_len > secondaryEvent.clean_len) {
+        secondaryEvent = ev;
+      }
+    }
+
+    const eventIds = evList.map((e) => e.id);
+    const snippet = topEvent.content ? cleanFlat(topEvent.content, 140) : '';
+    const secondarySnippet =
+      secondaryEvent && secondaryEvent.content ? cleanFlat(secondaryEvent.content, 200) : undefined;
+
+    for (const region of matchingRegions) {
+      const rParams = regionParams.get(region)!;
+      let subCount = 0;
+      for (const len of cleanLens) {
+        if (len >= rParams.sub_threshold) subCount += 1;
+      }
+      const rhoSub = subCount / postCount;
+      const sDiscourse = Math.pow(rhoSub, rParams.alpha_s) * Math.log(1 + medianCleanLen);
+      const modelE = modelD * sDiscourse;
+      const scores: Record<ModelId, number> = {
+        A: modelA,
+        B: modelB,
+        D: modelD,
+        E: modelE,
+      };
+
+      result[region].push({
+        id: topEvent.id,
+        eventIds,
+        authorPubkeys,
+        topEventId: topEvent.id,
+        secondaryEventId: secondaryEvent?.id,
+        snippet,
+        secondarySnippet,
+        latestTs,
+        earliestTs,
+        dominantLang,
+        isJp,
+        breakdown: {
+          score: scores[options.model],
+          scores,
+          m_ref: mRef,
+          k_eff: kEff,
+          k_combat: kCombat,
+          g_battle: gBattle,
+          s_discourse: sDiscourse,
+          bidir_pairs: bidirPairs,
+          non_hub_pairs: nonHubPairs,
+          max_alt_depth: maxAltDepth,
+          quote_edges: quoteEdgesCount,
+          rho_sub: rhoSub,
+          median_clean_len: medianCleanLen,
+          post_count: postCount,
+          author_count: authorPubkeys.length,
+          missing_parent_ids: missingIds,
+        },
+      });
+    }
+  }
+
+  for (const region of options.regions) {
+    result[region].sort((a, b) => b.breakdown.score - a.breakdown.score);
+    result[region] = result[region].slice(0, limit);
+  }
+
+  return result;
+}

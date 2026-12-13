@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import type { AuthorPairAggregate } from '../../src/core/pagerank';
 import type {
   AuthorMetrics,
+  EdgeType,
   IngestStatBucket,
   LangCode,
   RelayCursor,
@@ -13,13 +14,17 @@ import type {
   StoredProfile,
 } from '../../src/core/types';
 import type {
+  AuthorGraphAggregates,
   AuthorSortKey,
   EventRepository,
   PruneResult,
   StatDelta,
+  StatWindowSummary,
   StorageSummary,
   UpsertBatchResult,
 } from './repository';
+
+const MAX_VALID_REPLY_DELAY_SEC = 7 * 24 * 3600;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS events (
@@ -36,30 +41,29 @@ CREATE TABLE IF NOT EXISTS events (
   is_backfill  INTEGER NOT NULL DEFAULT 0,
   ingested_at  INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
-CREATE INDEX IF NOT EXISTS idx_events_pubkey  ON events(pubkey, created_at);
-CREATE INDEX IF NOT EXISTS idx_events_lang_ts ON events(lang, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_created   ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_stream_ts ON events(is_backfill, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_pubkey    ON events(pubkey, created_at);
 
 CREATE TABLE IF NOT EXISTS edges (
-  key          TEXT PRIMARY KEY,
   src_event_id TEXT NOT NULL,
   dst_event_id TEXT NOT NULL,
   src_pubkey   TEXT NOT NULL,
   dst_pubkey   TEXT,
   edge_type    TEXT NOT NULL,
-  created_at   INTEGER NOT NULL
-);
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY (src_event_id, dst_event_id, edge_type)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_edges_created ON edges(created_at);
 CREATE INDEX IF NOT EXISTS idx_edges_dst     ON edges(dst_event_id);
-CREATE INDEX IF NOT EXISTS idx_edges_src     ON edges(src_event_id);
 CREATE INDEX IF NOT EXISTS idx_edges_authors ON edges(src_pubkey, dst_pubkey, created_at);
 
 CREATE TABLE IF NOT EXISTS event_hashtags (
-  key        TEXT PRIMARY KEY,
   event_id   TEXT NOT NULL,
   tag        TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (event_id, tag)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_hashtags_tag     ON event_hashtags(tag, created_at);
 CREATE INDEX IF NOT EXISTS idx_hashtags_created ON event_hashtags(created_at);
 
@@ -87,12 +91,14 @@ CREATE TABLE IF NOT EXISTS author_metrics (
 );
 
 CREATE TABLE IF NOT EXISTS ingest_stats (
-  bucket_ts       INTEGER PRIMARY KEY,
-  total_received  INTEGER NOT NULL,
-  machine_dropped INTEGER NOT NULL,
-  isolated_count  INTEGER NOT NULL,
-  reply_count     INTEGER NOT NULL,
-  quote_count     INTEGER NOT NULL
+  bucket_ts         INTEGER PRIMARY KEY,
+  total_received    INTEGER NOT NULL,
+  machine_dropped   INTEGER NOT NULL,
+  isolated_count    INTEGER NOT NULL,
+  reply_count       INTEGER NOT NULL,
+  quote_count       INTEGER NOT NULL,
+  duplicate_skipped INTEGER NOT NULL DEFAULT 0,
+  oversized_dropped INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS relay_cursors (
@@ -109,11 +115,21 @@ CREATE TABLE IF NOT EXISTS missing_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_missing_checked ON missing_cache(checked_at);
 
+-- External-Content FTS5: stores zero duplicate content bytes; triggers keep it strictly in sync.
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
-  id UNINDEXED,
   content,
+  content='events',
+  content_rowid='rowid',
   tokenize='trigram'
 );
+
+CREATE TRIGGER IF NOT EXISTS events_fts_ai AFTER INSERT ON events BEGIN
+  INSERT INTO events_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS events_fts_ad AFTER DELETE ON events BEGIN
+  INSERT INTO events_fts(events_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+END;
 `;
 
 interface ExistingEventRow {
@@ -130,18 +146,8 @@ interface StatSumRow {
   isolated_count: number | null;
   reply_count: number | null;
   quote_count: number | null;
-}
-
-function parseRelayList(raw: string): string[] {
-  try {
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((x): x is string => typeof x === 'string');
-    }
-  } catch {
-    // fallback for unexpected text
-  }
-  return [];
+  duplicate_skipped: number | null;
+  oversized_dropped: number | null;
 }
 
 interface StoredEventRow {
@@ -159,6 +165,33 @@ interface StoredEventRow {
   ingested_at: number;
 }
 
+interface RawEdgeRow {
+  src_event_id: string;
+  dst_event_id: string;
+  src_pubkey: string;
+  dst_pubkey: string | null;
+  edge_type: string;
+  created_at: number;
+}
+
+interface RawHashtagRow {
+  event_id: string;
+  tag: string;
+  created_at: number;
+}
+
+function parseRelayList(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === 'string');
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return [];
+}
+
 function rowToStoredEvent(row: StoredEventRow): StoredEvent {
   return {
     id: row.id,
@@ -173,6 +206,28 @@ function rowToStoredEvent(row: StoredEventRow): StoredEvent {
     relays: parseRelayList(row.relays),
     is_backfill: row.is_backfill === 1 ? 1 : 0,
     ingested_at: row.ingested_at,
+  };
+}
+
+function rowToStoredEdge(row: RawEdgeRow): StoredEdge {
+  const edgeType = row.edge_type as EdgeType;
+  return {
+    key: `${row.src_event_id}:${row.dst_event_id}:${edgeType}`,
+    src_event_id: row.src_event_id,
+    dst_event_id: row.dst_event_id,
+    src_pubkey: row.src_pubkey,
+    dst_pubkey: row.dst_pubkey,
+    edge_type: edgeType,
+    created_at: row.created_at,
+  };
+}
+
+function rowToStoredHashtag(row: RawHashtagRow): StoredHashtag {
+  return {
+    key: `${row.event_id}:${row.tag}`,
+    event_id: row.event_id,
+    tag: row.tag,
+    created_at: row.created_at,
   };
 }
 
@@ -200,7 +255,6 @@ export class SqliteEventRepository implements EventRepository {
 
   private readonly stmtGetExistingEvent: Database.Statement;
   private readonly stmtInsertEvent: Database.Statement;
-  private readonly stmtInsertEventFts: Database.Statement;
   private readonly stmtUpdateExistingEvent: Database.Statement;
   private readonly stmtUpsertEdge: Database.Statement;
   private readonly stmtPatchEdgeDstPubkey: Database.Statement;
@@ -216,6 +270,7 @@ export class SqliteEventRepository implements EventRepository {
     edges: StoredEdge[],
     hashtags: StoredHashtag[],
     statDeltas: StatDelta[],
+    relayCursors: RelayCursor[],
   ) => UpsertBatchResult;
 
   private readonly txPrune: (nowSec: number, retentionDays: number) => PruneResult;
@@ -236,7 +291,6 @@ export class SqliteEventRepository implements EventRepository {
       this.db.pragma('journal_mode = WAL');
       this.db.pragma('synchronous = NORMAL');
       this.db.exec(SCHEMA_SQL);
-      this.ensureFtsPopulated();
     }
 
     this.stmtGetExistingEvent = this.db.prepare(
@@ -251,9 +305,6 @@ export class SqliteEventRepository implements EventRepository {
         @is_isolated, @has_reply, @has_quote, @relays, @is_backfill, @ingested_at
       )
     `);
-    this.stmtInsertEventFts = this.db.prepare(
-      'INSERT INTO events_fts (rowid, id, content) VALUES (?, ?, ?)',
-    );
     this.stmtUpdateExistingEvent = this.db.prepare(`
       UPDATE events
       SET relays = @relays,
@@ -265,32 +316,37 @@ export class SqliteEventRepository implements EventRepository {
     `);
 
     this.stmtUpsertEdge = this.db.prepare(`
-      INSERT INTO edges (key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at)
-      VALUES (@key, @src_event_id, @dst_event_id, @src_pubkey, @dst_pubkey, @edge_type, @created_at)
-      ON CONFLICT(key) DO UPDATE SET
+      INSERT INTO edges (src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at)
+      VALUES (@src_event_id, @dst_event_id, @src_pubkey, @dst_pubkey, @edge_type, @created_at)
+      ON CONFLICT(src_event_id, dst_event_id, edge_type) DO UPDATE SET
         dst_pubkey = COALESCE(edges.dst_pubkey, excluded.dst_pubkey)
+      WHERE edges.dst_pubkey IS NULL AND excluded.dst_pubkey IS NOT NULL
     `);
     this.stmtPatchEdgeDstPubkey = this.db.prepare(
       'UPDATE edges SET dst_pubkey = ? WHERE dst_event_id = ? AND dst_pubkey IS NULL',
     );
 
     this.stmtInsertHashtag = this.db.prepare(`
-      INSERT OR IGNORE INTO event_hashtags (key, event_id, tag, created_at)
-      VALUES (@key, @event_id, @tag, @created_at)
+      INSERT OR IGNORE INTO event_hashtags (event_id, tag, created_at)
+      VALUES (@event_id, @tag, @created_at)
     `);
 
     this.stmtUpsertStat = this.db.prepare(`
       INSERT INTO ingest_stats (
-        bucket_ts, total_received, machine_dropped, isolated_count, reply_count, quote_count
+        bucket_ts, total_received, machine_dropped, isolated_count, reply_count, quote_count,
+        duplicate_skipped, oversized_dropped
       ) VALUES (
-        @bucket_ts, @total_received, @machine_dropped, @isolated_count, @reply_count, @quote_count
+        @bucket_ts, @total_received, @machine_dropped, @isolated_count, @reply_count, @quote_count,
+        @duplicate_skipped, @oversized_dropped
       )
       ON CONFLICT(bucket_ts) DO UPDATE SET
-        total_received  = ingest_stats.total_received  + excluded.total_received,
-        machine_dropped = ingest_stats.machine_dropped + excluded.machine_dropped,
-        isolated_count  = ingest_stats.isolated_count  + excluded.isolated_count,
-        reply_count     = ingest_stats.reply_count     + excluded.reply_count,
-        quote_count     = ingest_stats.quote_count     + excluded.quote_count
+        total_received    = ingest_stats.total_received    + excluded.total_received,
+        machine_dropped   = ingest_stats.machine_dropped   + excluded.machine_dropped,
+        isolated_count    = ingest_stats.isolated_count    + excluded.isolated_count,
+        reply_count       = ingest_stats.reply_count       + excluded.reply_count,
+        quote_count       = ingest_stats.quote_count       + excluded.quote_count,
+        duplicate_skipped = ingest_stats.duplicate_skipped + excluded.duplicate_skipped,
+        oversized_dropped = ingest_stats.oversized_dropped + excluded.oversized_dropped
     `);
 
     this.stmtGetCursor = this.db.prepare(
@@ -333,12 +389,13 @@ export class SqliteEventRepository implements EventRepository {
         edges: StoredEdge[],
         hashtags: StoredHashtag[],
         statDeltas: StatDelta[],
+        relayCursors: RelayCursor[],
       ): UpsertBatchResult => {
         let newEvents = 0;
         let newEdges = 0;
         let patchedEdgeTargets = 0;
 
-        // Deduplicate events within the same batch before hitting SQLite
+        // Deduplicate events within the same batch before touching SQLite
         const dedupedEvents = new Map<string, StoredEvent>();
         for (const ev of events) {
           const prev = dedupedEvents.get(ev.id);
@@ -362,24 +419,43 @@ export class SqliteEventRepository implements EventRepository {
           incomingAuthors.set(ev.id, ev.pubkey);
           const existing = this.stmtGetExistingEvent.get(ev.id) as ExistingEventRow | undefined;
           if (!existing) {
-            const info = this.stmtInsertEvent.run({
+            this.stmtInsertEvent.run({
               ...ev,
               relays: JSON.stringify(Array.from(new Set(ev.relays))),
             });
-            this.stmtInsertEventFts.run(info.lastInsertRowid, ev.id, ev.content);
             newEvents += 1;
           } else {
-            const mergedRelays = Array.from(
-              new Set([...parseRelayList(existing.relays), ...ev.relays]),
-            );
-            this.stmtUpdateExistingEvent.run({
-              id: ev.id,
-              relays: JSON.stringify(mergedRelays),
-              is_isolated: existing.is_isolated === 0 || ev.is_isolated === 0 ? 0 : 1,
-              has_reply: existing.has_reply === 1 || ev.has_reply === 1 ? 1 : 0,
-              has_quote: existing.has_quote === 1 || ev.has_quote === 1 ? 1 : 0,
-              is_backfill: existing.is_backfill === 0 || ev.is_backfill === 0 ? 0 : 1,
-            });
+            const existingRelays = parseRelayList(existing.relays);
+            const relaySet = new Set(existingRelays);
+            let relayChanged = false;
+            for (const r of ev.relays) {
+              if (!relaySet.has(r)) {
+                relaySet.add(r);
+                relayChanged = true;
+              }
+            }
+            const nextIsolated = existing.is_isolated === 0 || ev.is_isolated === 0 ? 0 : 1;
+            const nextReply = existing.has_reply === 1 || ev.has_reply === 1 ? 1 : 0;
+            const nextQuote = existing.has_quote === 1 || ev.has_quote === 1 ? 1 : 0;
+            const nextBackfill = existing.is_backfill === 0 || ev.is_backfill === 0 ? 0 : 1;
+
+            // Skip unnecessary UPDATE writes when nothing actually changed
+            if (
+              relayChanged ||
+              nextIsolated !== existing.is_isolated ||
+              nextReply !== existing.has_reply ||
+              nextQuote !== existing.has_quote ||
+              nextBackfill !== existing.is_backfill
+            ) {
+              this.stmtUpdateExistingEvent.run({
+                id: ev.id,
+                relays: JSON.stringify(Array.from(relaySet)),
+                is_isolated: nextIsolated,
+                has_reply: nextReply,
+                has_quote: nextQuote,
+                is_backfill: nextBackfill,
+              });
+            }
           }
         }
 
@@ -387,8 +463,12 @@ export class SqliteEventRepository implements EventRepository {
           const resolvedDst =
             edge.dst_pubkey ?? incomingAuthors.get(edge.dst_event_id) ?? null;
           const info = this.stmtUpsertEdge.run({
-            ...edge,
+            src_event_id: edge.src_event_id,
+            dst_event_id: edge.dst_event_id,
+            src_pubkey: edge.src_pubkey,
             dst_pubkey: resolvedDst,
+            edge_type: edge.edge_type,
+            created_at: edge.created_at,
           });
           if (info.changes > 0) {
             newEdges += 1;
@@ -402,27 +482,47 @@ export class SqliteEventRepository implements EventRepository {
         }
 
         for (const tag of hashtags) {
-          this.stmtInsertHashtag.run(tag);
+          this.stmtInsertHashtag.run({
+            event_id: tag.event_id,
+            tag: tag.tag,
+            created_at: tag.created_at,
+          });
         }
 
-        // Aggregate stat deltas by bucket_ts inside batch
+        // Aggregate stat deltas by bucket_ts inside the same transaction
         if (statDeltas.length > 0) {
-          const aggregated = new Map<number, StatDelta>();
+          const aggregated = new Map<number, Required<StatDelta>>();
           for (const d of statDeltas) {
             const cur = aggregated.get(d.bucket_ts);
             if (!cur) {
-              aggregated.set(d.bucket_ts, { ...d });
+              aggregated.set(d.bucket_ts, {
+                bucket_ts: d.bucket_ts,
+                total_received: d.total_received,
+                machine_dropped: d.machine_dropped,
+                isolated_count: d.isolated_count,
+                reply_count: d.reply_count,
+                quote_count: d.quote_count,
+                duplicate_skipped: d.duplicate_skipped ?? 0,
+                oversized_dropped: d.oversized_dropped ?? 0,
+              });
             } else {
               cur.total_received += d.total_received;
               cur.machine_dropped += d.machine_dropped;
               cur.isolated_count += d.isolated_count;
               cur.reply_count += d.reply_count;
               cur.quote_count += d.quote_count;
+              cur.duplicate_skipped += d.duplicate_skipped ?? 0;
+              cur.oversized_dropped += d.oversized_dropped ?? 0;
             }
           }
           for (const delta of aggregated.values()) {
             this.stmtUpsertStat.run(delta);
           }
+        }
+
+        // Persist only dirty relay cursors inside the exact same transaction
+        for (const cursor of relayCursors) {
+          this.stmtUpsertCursor.run(cursor);
         }
 
         return { newEvents, newEdges, patchedEdgeTargets };
@@ -431,16 +531,7 @@ export class SqliteEventRepository implements EventRepository {
 
     const stmtPruneEdges = this.db.prepare('DELETE FROM edges WHERE created_at < ?');
     const stmtPruneHashtags = this.db.prepare('DELETE FROM event_hashtags WHERE created_at < ?');
-    const stmtPruneEventsFts = this.db.prepare(`
-      DELETE FROM events_fts
-      WHERE rowid IN (
-        SELECT rowid FROM events
-        WHERE created_at < ?
-          AND NOT EXISTS (
-            SELECT 1 FROM edges WHERE edges.dst_event_id = events.id
-          )
-      )
-    `);
+    // AFTER DELETE trigger on `events` automatically removes the corresponding External-Content FTS5 entry.
     const stmtPruneEvents = this.db.prepare(`
       DELETE FROM events
       WHERE created_at < ?
@@ -455,10 +546,8 @@ export class SqliteEventRepository implements EventRepository {
       const cutoff = nowSec - retentionDays * 86400;
       const missingCutoff = nowSec - 24 * 3600;
 
-      // Order matters: drop expired edges first, then delete FTS rows by matching rowid, then events.
       const prunedEdges = stmtPruneEdges.run(cutoff).changes;
       const prunedHashtags = stmtPruneHashtags.run(cutoff).changes;
-      stmtPruneEventsFts.run(cutoff);
       const prunedEvents = stmtPruneEvents.run(cutoff).changes;
       const prunedStats = stmtPruneStats.run(cutoff).changes;
       const prunedMissing = stmtPruneMissing.run(missingCutoff).changes;
@@ -473,52 +562,52 @@ export class SqliteEventRepository implements EventRepository {
     });
   }
 
-  private ensureFtsPopulated(): void {
-    const evCount = (
-      this.db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }
-    ).cnt;
-    if (evCount === 0) return;
-
-    const ftsCount = (
-      this.db.prepare('SELECT COUNT(*) AS cnt FROM events_fts').get() as { cnt: number }
-    ).cnt;
-    if (ftsCount === 0) {
-      const t0 = performance.now();
-      this.db.exec(
-        'INSERT INTO events_fts (rowid, id, content) SELECT rowid, id, content FROM events',
-      );
-      console.log(
-        `[db] Built initial FTS5 trigram index for ${evCount} existing events in ${Math.round(performance.now() - t0)}ms`,
-      );
-    }
-  }
-
   upsertNormalizedBatch(
     events: StoredEvent[],
     edges: StoredEdge[],
     hashtags: StoredHashtag[],
     statDeltas: StatDelta[],
+    relayCursors: RelayCursor[] = [],
   ): UpsertBatchResult {
     if (
       events.length === 0 &&
       edges.length === 0 &&
       hashtags.length === 0 &&
-      statDeltas.length === 0
+      statDeltas.length === 0 &&
+      relayCursors.length === 0
     ) {
       return { newEvents: 0, newEdges: 0, patchedEdgeTargets: 0 };
     }
-    return this.txUpsertBatch(events, edges, hashtags, statDeltas);
+    return this.txUpsertBatch(events, edges, hashtags, statDeltas, relayCursors);
   }
 
   pruneExpired(nowSec: number, retentionDays: number): PruneResult {
     const result = this.txPrune(nowSec, retentionDays);
     this.db.pragma('optimize');
-    try {
-      this.db.pragma('wal_checkpoint(PASSIVE)');
-    } catch {
-      // ignore for in-memory DB
-    }
+    this.checkpointWal();
     return result;
+  }
+
+  /** Try TRUNCATE checkpoint so the WAL file does not stay bloated at high-water mark */
+  checkpointWal(): void {
+    if (this.readonlyMode || this.dbPath === ':memory:') return;
+    try {
+      const res = this.db.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+        busy: number;
+        log: number;
+        checkpointed: number;
+      }>;
+      if (res[0]?.busy) {
+        this.db.pragma('wal_checkpoint(PASSIVE)');
+      }
+    } catch {
+      // ignore if busy or in-memory
+    }
+  }
+
+  /** Run SQLite FTS5 internal integrity verification (throws on corruption/mismatch) */
+  verifyFtsIntegrity(): void {
+    this.db.exec("INSERT INTO events_fts(events_fts) VALUES('integrity-check')");
   }
 
   getRelayCursor(relayUrl: string): RelayCursor | null {
@@ -556,17 +645,19 @@ export class SqliteEventRepository implements EventRepository {
   }
 
   getAllEdges(): StoredEdge[] {
-    return this.db
+    const rows = this.db
       .prepare(
-        'SELECT key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges',
+        'SELECT src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges',
       )
-      .all() as StoredEdge[];
+      .all() as RawEdgeRow[];
+    return rows.map(rowToStoredEdge);
   }
 
   getAllHashtags(): StoredHashtag[] {
-    return this.db
-      .prepare('SELECT key, event_id, tag, created_at FROM event_hashtags')
-      .all() as StoredHashtag[];
+    const rows = this.db
+      .prepare('SELECT event_id, tag, created_at FROM event_hashtags')
+      .all() as RawHashtagRow[];
+    return rows.map(rowToStoredHashtag);
   }
 
   getAllProfiles(): StoredProfile[] {
@@ -590,12 +681,7 @@ export class SqliteEventRepository implements EventRepository {
     }));
   }
 
-  getAuthorPairAggregates(): {
-    pairs: AuthorPairAggregate[];
-    postCountByAuthor: Map<string, number>;
-    earliestTs: number | null;
-    latestTs: number | null;
-  } {
+  getAuthorPairAggregates(): AuthorGraphAggregates {
     const pairs = this.db
       .prepare(`
         SELECT
@@ -617,15 +703,44 @@ export class SqliteEventRepository implements EventRepository {
       postCountByAuthor.set(r.pubkey, r.cnt);
     }
 
-    const span = this.db
-      .prepare('SELECT MIN(created_at) AS min_ts, MAX(created_at) AS max_ts FROM events')
+    // Deduplicate (src_event_id, dst_event_id) across reply/root so reply delay is not double-counted
+    const delayRows = this.db
+      .prepare(`
+        SELECT
+          e.src_pubkey AS pubkey,
+          (MIN(e.created_at) - dst.created_at) AS delay_sec
+        FROM edges e
+        JOIN events dst ON e.dst_event_id = dst.id
+        WHERE e.edge_type IN ('reply', 'root')
+          AND e.src_pubkey != dst.pubkey
+        GROUP BY e.src_event_id, e.dst_event_id
+        HAVING delay_sec >= 0 AND delay_sec <= ?
+      `)
+      .all(MAX_VALID_REPLY_DELAY_SEC) as Array<{ pubkey: string; delay_sec: number }>;
+
+    const replyDelaysByAuthor = new Map<string, number[]>();
+    for (const r of delayRows) {
+      let arr = replyDelaysByAuthor.get(r.pubkey);
+      if (!arr) {
+        arr = [];
+        replyDelaysByAuthor.set(r.pubkey, arr);
+      }
+      arr.push(r.delay_sec);
+    }
+
+    // Use stream-only (is_backfill = 0) span so ancient backfilled roots never distort windowDays
+    const streamSpan = this.db
+      .prepare(
+        'SELECT MIN(created_at) AS min_ts, MAX(created_at) AS max_ts FROM events WHERE is_backfill = 0',
+      )
       .get() as { min_ts: number | null; max_ts: number | null };
 
     return {
       pairs,
       postCountByAuthor,
-      earliestTs: span.min_ts,
-      latestTs: span.max_ts,
+      replyDelaysByAuthor,
+      earliestTs: streamSpan.min_ts,
+      latestTs: streamSpan.max_ts,
     };
   }
 
@@ -655,11 +770,12 @@ export class SqliteEventRepository implements EventRepository {
   }
 
   getEdgesSince(minTs: number): StoredEdge[] {
-    return this.db
+    const rows = this.db
       .prepare(
-        'SELECT key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges WHERE created_at >= ?',
+        'SELECT src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges WHERE created_at >= ?',
       )
-      .all(minTs) as StoredEdge[];
+      .all(minTs) as RawEdgeRow[];
+    return rows.map(rowToStoredEdge);
   }
 
   getHashtagsForEventIds(ids: string[]): StoredHashtag[] {
@@ -670,10 +786,10 @@ export class SqliteEventRepository implements EventRepository {
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT key, event_id, tag, created_at FROM event_hashtags WHERE event_id IN (${placeholders})`,
+          `SELECT event_id, tag, created_at FROM event_hashtags WHERE event_id IN (${placeholders})`,
         )
-        .all(...chunk) as StoredHashtag[];
-      for (const r of rows) out.push(r);
+        .all(...chunk) as RawHashtagRow[];
+      for (const r of rows) out.push(rowToStoredHashtag(r));
     }
     return out;
   }
@@ -681,7 +797,7 @@ export class SqliteEventRepository implements EventRepository {
   /**
    * Fast SQLite-backed search:
    * - `#hashtag`: indexed lookup in event_hashtags
-   * - 3+ char terms: FTS5 trigram index MATCH joined by integer rowid
+   * - 3+ char terms: External-Content FTS5 trigram MATCH joined by rowid
    * - 1-2 char terms: time-bounded LIKE fallback with escaped wildcards
    */
   searchEventIdsByTerms(terms: string[], minTs: number, limit = 600): string[] {
@@ -713,14 +829,13 @@ export class SqliteEventRepository implements EventRepository {
               SELECT e.id
               FROM events_fts f
               JOIN events e ON e.rowid = f.rowid
-              WHERE f.content MATCH ? AND e.created_at >= ?
+              WHERE events_fts MATCH ? AND e.created_at >= ?
               ORDER BY e.created_at DESC
               LIMIT ?
             `)
             .all(phrase, minTs, perTermLimit) as Array<{ id: string }>;
           for (const r of rows) matchIds.add(r.id);
         } catch {
-          // Safe fallback if any exotic Unicode punctuation breaks FTS syntax
           const pattern = `%${escapeLikePattern(rawTerm)}%`;
           const rows = this.db
             .prepare(
@@ -767,10 +882,13 @@ export class SqliteEventRepository implements EventRepository {
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT key, src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges WHERE src_event_id IN (${placeholders}) OR dst_event_id IN (${placeholders})`,
+          `SELECT src_event_id, dst_event_id, src_pubkey, dst_pubkey, edge_type, created_at FROM edges WHERE src_event_id IN (${placeholders}) OR dst_event_id IN (${placeholders})`,
         )
-        .all(...chunk, ...chunk) as StoredEdge[];
-      for (const e of rows) edgeMap.set(e.key, e);
+        .all(...chunk, ...chunk) as RawEdgeRow[];
+      for (const r of rows) {
+        const edge = rowToStoredEdge(r);
+        edgeMap.set(edge.key, edge);
+      }
     }
     return Array.from(edgeMap.values());
   }
@@ -939,14 +1057,27 @@ export class SqliteEventRepository implements EventRepository {
 
   getStorageSummary(nowSec: number): StorageSummary {
     const evAgg = this.db
-      .prepare(
-        'SELECT COUNT(*) AS cnt, COUNT(DISTINCT pubkey) AS authors, MIN(created_at) AS min_ts, MAX(created_at) AS max_ts FROM events',
-      )
+      .prepare(`
+        SELECT
+          COUNT(*) AS total_cnt,
+          SUM(CASE WHEN is_backfill = 0 THEN 1 ELSE 0 END) AS stream_cnt,
+          SUM(CASE WHEN is_backfill = 1 THEN 1 ELSE 0 END) AS backfill_cnt,
+          COUNT(DISTINCT pubkey) AS authors,
+          MIN(CASE WHEN is_backfill = 0 THEN created_at END) AS stream_min_ts,
+          MAX(CASE WHEN is_backfill = 0 THEN created_at END) AS stream_max_ts,
+          MIN(created_at) AS all_min_ts,
+          MAX(created_at) AS all_max_ts
+        FROM events
+      `)
       .get() as {
-      cnt: number;
+      total_cnt: number;
+      stream_cnt: number | null;
+      backfill_cnt: number | null;
       authors: number;
-      min_ts: number | null;
-      max_ts: number | null;
+      stream_min_ts: number | null;
+      stream_max_ts: number | null;
+      all_min_ts: number | null;
+      all_max_ts: number | null;
     };
 
     const edgeCount = (
@@ -957,15 +1088,17 @@ export class SqliteEventRepository implements EventRepository {
       this.db.prepare('SELECT COUNT(*) AS cnt FROM profiles').get() as { cnt: number }
     ).cnt;
 
-    const sumWindow = (sinceTs: number) => {
+    const sumWindow = (sinceTs: number): StatWindowSummary => {
       const row = this.db
         .prepare(`
           SELECT
-            SUM(total_received)  AS total_received,
-            SUM(machine_dropped) AS machine_dropped,
-            SUM(isolated_count)  AS isolated_count,
-            SUM(reply_count)     AS reply_count,
-            SUM(quote_count)     AS quote_count
+            SUM(total_received)    AS total_received,
+            SUM(machine_dropped)   AS machine_dropped,
+            SUM(isolated_count)    AS isolated_count,
+            SUM(reply_count)       AS reply_count,
+            SUM(quote_count)       AS quote_count,
+            SUM(duplicate_skipped) AS duplicate_skipped,
+            SUM(oversized_dropped) AS oversized_dropped
           FROM ingest_stats
           WHERE bucket_ts >= ?
         `)
@@ -976,17 +1109,33 @@ export class SqliteEventRepository implements EventRepository {
         isolatedCount: row.isolated_count ?? 0,
         replyCount: row.reply_count ?? 0,
         quoteCount: row.quote_count ?? 0,
+        duplicateSkipped: row.duplicate_skipped ?? 0,
+        oversizedDropped: row.oversized_dropped ?? 0,
       };
     };
 
+    const recent30m = sumWindow(nowSec - 1800);
+    const sizes = this.computeDbFileBytes();
+    const streamEarliestTs = evAgg.stream_min_ts;
+    const streamLatestTs = evAgg.stream_max_ts;
+
     return {
-      totalEvents: evAgg.cnt,
+      totalEvents: evAgg.total_cnt,
+      streamEvents: evAgg.stream_cnt ?? 0,
+      backfillEvents: evAgg.backfill_cnt ?? 0,
       totalEdges: edgeCount,
+      streamAuthors: evAgg.authors,
       totalAuthors: evAgg.authors,
       totalProfiles: profileCount,
-      earliestTs: evAgg.min_ts,
-      latestTs: evAgg.max_ts,
-      dbSizeBytes: this.computeDbSizeBytes(),
+      streamEarliestTs,
+      streamLatestTs,
+      earliestTs: streamEarliestTs ?? evAgg.all_min_ts,
+      latestTs: streamLatestTs ?? evAgg.all_max_ts,
+      dbMainBytes: sizes.mainBytes,
+      dbWalBytes: sizes.walBytes,
+      dbShmBytes: sizes.shmBytes,
+      dbSizeBytes: sizes.mainBytes + sizes.walBytes + sizes.shmBytes,
+      recent30mReceived: recent30m.totalReceived,
       recent1h: sumWindow(nowSec - 3600),
       recent24h: sumWindow(nowSec - 24 * 3600),
     };
@@ -1000,17 +1149,22 @@ export class SqliteEventRepository implements EventRepository {
       .all(sinceTs) as IngestStatBucket[];
   }
 
-  private computeDbSizeBytes(): number {
-    if (this.dbPath === ':memory:') return 0;
-    let total = 0;
-    for (const suffix of ['', '-wal', '-shm']) {
-      try {
-        total += fs.statSync(`${this.dbPath}${suffix}`).size;
-      } catch {
-        // file may not exist yet
-      }
+  private computeDbFileBytes(): { mainBytes: number; walBytes: number; shmBytes: number } {
+    if (this.dbPath === ':memory:') {
+      return { mainBytes: 0, walBytes: 0, shmBytes: 0 };
     }
-    return total;
+    const statSize = (p: string): number => {
+      try {
+        return fs.statSync(p).size;
+      } catch {
+        return 0;
+      }
+    };
+    return {
+      mainBytes: statSize(this.dbPath),
+      walBytes: statSize(`${this.dbPath}-wal`),
+      shmBytes: statSize(`${this.dbPath}-shm`),
+    };
   }
 
   /** Exposed strictly for tests to inspect raw state */
@@ -1021,13 +1175,7 @@ export class SqliteEventRepository implements EventRepository {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (!this.readonlyMode) {
-      try {
-        this.db.pragma('wal_checkpoint(TRUNCATE)');
-      } catch {
-        // ignore if read-only or in-memory
-      }
-    }
+    this.checkpointWal();
     this.db.close();
   }
 }

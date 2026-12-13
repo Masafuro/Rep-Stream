@@ -2,7 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
-const base = process.env.VITE_BASE_PATH || '/Rep-Stream/';
+const base = process.env.VITE_BASE_PATH || '/';
 
 export default defineConfig({
   base,
@@ -35,7 +35,4 @@ export default defineConfig({
       },
     }),
   ],
-  worker: {
-    format: 'es',
-  },
 });
