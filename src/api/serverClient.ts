@@ -12,6 +12,7 @@ import type {
 import type { RelayRegion } from '../config/relays';
 
 export type ServerRelayState = 'idle' | 'connecting' | 'open' | 'backoff' | 'closed';
+export type RelayEcologyState = 'active' | 'probation' | 'quarantined';
 export type ServiceHealth = 'healthy' | 'degraded' | 'down';
 
 export interface ServerRelayStatus {
@@ -28,12 +29,22 @@ export interface ServerRelayStatus {
   nextReconnectAt: number | null;
   consecutiveErrors: number;
   reconnectCount: number;
+  ecologyState: RelayEcologyState;
+  rawSamples: number;
+  noiseSamples: number;
+  signalSamples: number;
+  noiseRatePct: number;
+  signalRatePct: number;
+  quarantineCount: number;
+  quarantineUntil: number | null;
 }
 
 export interface ServerStatWindow {
   totalReceived: number;
   machineDropped: number;
   isolatedCount: number;
+  unlinkedHeld: number;
+  promotedCount: number;
   replyCount: number;
   quoteCount: number;
   duplicateSkipped: number;
@@ -45,38 +56,43 @@ export interface ServerStatWindow {
 export interface ServerStatusResponse {
   service: string;
   phase: string;
+  storageMode: string;
   health: ServiceHealth;
   nowTs: number;
   uptimeSec: number;
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+  };
   policy: {
     retentionDays: number;
     isolatedStrategy: string;
     humanSpamGate: string;
   };
   storage: {
+    hotEvents: number;
     totalEvents: number;
     streamEvents: number;
     backfillEvents: number;
+    pinnedEvents: number;
+    hotEventsCap: number;
     totalEdges: number;
+    dailyPairCount: number;
     streamAuthors: number;
+    graphAuthors: number;
     totalAuthors: number;
     totalProfiles: number;
     streamEarliestTs: number | null;
     streamLatestTs: number | null;
     earliestTs: number | null;
     latestTs: number | null;
-    dbMainMb: number;
-    dbWalMb: number;
-    dbSizeMb: number;
   };
   scorer: {
     computedAt: number | null;
     lastComputeMs: number;
     lastScope: 'short' | 'full' | null;
-    workerEnabled: boolean;
     cachedEvents: number;
     cachedEdges: number;
-    cachedAuthors: number;
     graphAuthors: number;
     cachedFronts: number;
     skippedIdleTicks: number;
@@ -86,9 +102,10 @@ export interface ServerStatusResponse {
     bootstrapping: boolean;
     isolatedBufferCount: number;
     isolatedBufferCapacity: number;
+    unlinkedBufferCount: number;
+    unlinkedBufferCapacity: number;
     promotedFromIsolatedCount: number;
-    ingestSeq: number;
-    lastFlushAt: number | null;
+    promotedFromUnlinkedCount: number;
     lastPruneAt: number | null;
     recent1h: ServerStatWindow;
     recent24h: ServerStatWindow;

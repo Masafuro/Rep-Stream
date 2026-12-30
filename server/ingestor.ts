@@ -12,24 +12,33 @@ import {
 } from '../src/core/sanitize';
 import type {
   RawNostrEvent,
-  RelayCursor,
   StoredEdge,
   StoredEvent,
   StoredHashtag,
 } from '../src/core/types';
-import type { EventRepository, PruneResult, StatDelta } from './db/repository';
-import type { NostrFilter, RelayConnection, ServerRelaySnapshot } from './relay/relayConnection';
-import { RelayPool, type ServiceHealth } from './relay/relayPool';
+import type { NostrFilter, RelayConnection } from './relay/relayConnection';
+import {
+  RelayPool,
+  type ServerRelayWithEcologySnapshot,
+  type ServiceHealth,
+} from './relay/relayPool';
+import type { MemoryStore, PruneResult } from './store/memoryStore';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const FLUSH_INTERVAL_MS = 5_000;
-const FLUSH_BATCH_THRESHOLD = 1_000;
 const PRUNE_INTERVAL_MS = 3600 * 1000;
-const MAX_KNOWN_AUTHORS = 250_000;
-const MAX_SEEN_EVENT_IDS = 150_000;
+const MAX_KNOWN_AUTHORS = 100_000;
+const MAX_SEEN_EVENT_IDS = 100_000;
+const DEFAULT_UNLINKED_RING_SIZE = 10_000;
+const COLD_START_HOT_THRESHOLD = 1_500;
 export const MAX_EVENT_CONTENT_CHARS = 8_192;
 export const MAX_EVENT_HASHTAGS = 10;
+
+interface HeldUnlinkedEntry {
+  event: StoredEvent;
+  edges: StoredEdge[];
+  hashtags: StoredHashtag[];
+}
 
 export interface ServerIngestorStatus {
   running: boolean;
@@ -37,67 +46,61 @@ export interface ServerIngestorStatus {
   retentionDays: number;
   isolatedBufferCount: number;
   isolatedBufferCapacity: number;
+  unlinkedBufferCount: number;
+  unlinkedBufferCapacity: number;
   promotedFromIsolatedCount: number;
-  ingestSeq: number;
-  lastFlushAt: number | null;
+  promotedFromUnlinkedCount: number;
   lastPruneAt: number | null;
   lastPruneResult: PruneResult | null;
-  relays: ServerRelaySnapshot[];
+  relays: ServerRelayWithEcologySnapshot[];
 }
 
 export class ServerIngestor {
-  private readonly repo: EventRepository;
+  private readonly store: MemoryStore;
   private readonly configs: RelayConfig[];
   private readonly retentionDays: number;
   private readonly retentionSec: number;
   private readonly isolatedRingSize: number;
+  private readonly unlinkedRingSize: number;
   private readonly pool: RelayPool;
 
   private readonly liveFilters = new Map<string, NostrFilter>();
   private readonly relayNewestTs = new Map<string, number>();
   private readonly relayOldestTs = new Map<string, number>();
   private readonly relayFetchedCount = new Map<string, number>();
-  private readonly dirtyCursorRelays = new Set<string>();
 
-  /** Bounded insertion-order map holding isolated posts in memory until referenced */
+  /** Stage 1a: Bounded ring holding isolated (no e/q tag) posts until referenced */
   private readonly isolatedRing = new Map<string, StoredEvent>();
+  /** Stage 1b: Bounded ring holding unlinked one-way (unknown parent, non-core) posts until referenced */
+  private readonly unlinkedRing = new Map<string, HeldUnlinkedEntry>();
   /** Bounded lookup map of eventId -> pubkey for fast dst_pubkey resolution */
   private readonly knownEventAuthors = new Map<string, string>();
-  /** Bounded insertion-order set to deduplicate cross-relay redeliveries before touching SQLite */
+  /** Bounded insertion-order set to deduplicate cross-relay redeliveries */
   private readonly seenEventIds = new Set<string>();
 
-  private pendingEvents: StoredEvent[] = [];
-  private pendingEdges: StoredEdge[] = [];
-  private pendingHashtags: StoredHashtag[] = [];
-  private pendingStats: StatDelta[] = [];
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
-
   private running = false;
   private bootstrapping = false;
   private promotedFromIsolatedCount = 0;
-  private ingestSeq = 0;
-  private lastFlushAt: number | null = null;
+  private promotedFromUnlinkedCount = 0;
   private lastPruneAt: number | null = null;
   private lastPruneResult: PruneResult | null = null;
 
   constructor(options: {
-    repo: EventRepository;
+    store: MemoryStore;
     relays: RelayConfig[];
     retentionDays: number;
-    isolatedRingSize: number;
+    isolatedRingSize?: number;
+    unlinkedRingSize?: number;
     pool?: RelayPool;
   }) {
-    this.repo = options.repo;
+    this.store = options.store;
     this.configs = options.relays.map((r) => ({ ...r }));
     this.retentionDays = options.retentionDays;
     this.retentionSec = options.retentionDays * 86400;
-    this.isolatedRingSize = options.isolatedRingSize;
+    this.isolatedRingSize = options.isolatedRingSize ?? 20_000;
+    this.unlinkedRingSize = options.unlinkedRingSize ?? DEFAULT_UNLINKED_RING_SIZE;
     this.pool = options.pool ?? new RelayPool({ relays: this.configs });
-  }
-
-  getIngestSeq(): number {
-    return this.ingestSeq;
   }
 
   getRelayPool(): RelayPool {
@@ -119,9 +122,10 @@ export class ServerIngestor {
       retentionDays: this.retentionDays,
       isolatedBufferCount: this.isolatedRing.size,
       isolatedBufferCapacity: this.isolatedRingSize,
+      unlinkedBufferCount: this.unlinkedRing.size,
+      unlinkedBufferCapacity: this.unlinkedRingSize,
       promotedFromIsolatedCount: this.promotedFromIsolatedCount,
-      ingestSeq: this.ingestSeq,
-      lastFlushAt: this.lastFlushAt,
+      promotedFromUnlinkedCount: this.promotedFromUnlinkedCount,
       lastPruneAt: this.lastPruneAt,
       lastPruneResult: this.lastPruneResult,
       relays: this.pool.getSnapshots(),
@@ -132,40 +136,13 @@ export class ServerIngestor {
     if (this.running) return;
     this.running = true;
 
-    // 1. Hydrate recent eventId -> pubkey lookup and dedup set from SQLite
-    const recentAuthors = this.repo.loadRecentEventAuthors(MAX_KNOWN_AUTHORS);
-    for (const [id, pubkey] of recentAuthors) {
-      this.knownEventAuthors.set(id, pubkey);
-      if (this.seenEventIds.size < MAX_SEEN_EVENT_IDS) {
-        this.seenEventIds.add(id);
-      }
-    }
-
-    // 2. Load saved relay cursors
-    const enabledRelays = this.configs.filter((r) => r.enabled);
-    for (const cfg of enabledRelays) {
-      const existingCursor = this.repo.getRelayCursor(cfg.url);
-      if (existingCursor) {
-        if (existingCursor.newest_ts !== null) {
-          this.relayNewestTs.set(cfg.url, existingCursor.newest_ts);
-        }
-        if (existingCursor.oldest_ts !== null) {
-          this.relayOldestTs.set(cfg.url, existingCursor.oldest_ts);
-        }
-        this.relayFetchedCount.set(cfg.url, existingCursor.total_fetched);
-      }
-    }
-
-    // 3. Run 14-day retention prune on startup and hourly thereafter
-    this.runPrune();
     this.pruneTimer = setInterval(() => {
       this.runPrune();
     }, PRUNE_INTERVAL_MS);
 
-    // 4. Start RelayPool (FSM connections + all-states watchdog)
     this.pool.start();
 
-    // 5. Bootstrap recent history / gap catch-up in background while registering persistent live subscriptions
+    const enabledRelays = this.configs.filter((r) => r.enabled);
     this.bootstrapping = true;
     void Promise.all(enabledRelays.map((cfg) => this.bootstrapAndSubscribe(cfg))).finally(() => {
       this.bootstrapping = false;
@@ -180,16 +157,9 @@ export class ServerIngestor {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
     }
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
 
     this.pool.stop();
     this.liveFilters.clear();
-
-    // Flush all remaining buffered events, edges, stats, and dirty relay cursors before DB close
-    this.flushNow();
   }
 
   private async bootstrapAndSubscribe(cfg: RelayConfig): Promise<void> {
@@ -201,12 +171,10 @@ export class ServerIngestor {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const minValidTs = nowSec - this.retentionSec;
-    const prevNewest = this.relayNewestTs.get(cfg.url) ?? null;
 
     if (opened && cfg.initialPages > 0) {
       let until: number | undefined = nowSec;
-      const since =
-        prevNewest !== null ? Math.max(prevNewest - 60, minValidTs) : minValidTs;
+      const since = minValidTs;
 
       for (let page = 0; page < cfg.initialPages; page++) {
         if (!this.running) return;
@@ -231,12 +199,10 @@ export class ServerIngestor {
         until = minTs - 1;
         await sleep(RELAY_POLITE_DELAY_MS);
       }
-      this.flushNow();
     }
 
     if (!this.running) return;
 
-    // Persistent live subscription: starts from last known cursor (clamped to retention window) so even slow-opening relays catch gaps.
     const latestKnown = this.relayNewestTs.get(cfg.url);
     const liveSince =
       latestKnown !== null && latestKnown !== undefined
@@ -255,11 +221,12 @@ export class ServerIngestor {
   }
 
   /**
-   * Normalize and route a single raw kind:1 event under v2 pure-math + storage-hygiene policy:
-   * - Enforce [now - 14d, now + 300s] time gate and lowercase hex IDs
-   * - Deduplicate cross-relay redeliveries in memory before touching SQLite
-   * - Drop non-human machine payloads and oversized (>8192 char) payloads; cap hashtags at 10
-   * - Keep isolated posts in memory ring buffer and promote to SQLite immediately when referenced
+   * Layer 1 pure-math + topology admission pipeline (zero-disk):
+   * 1. Protocol hygiene (kind:1, hex64, 14d window, dedup LRU, 8KB cap, machine payload drop)
+   * 2. Isolated posts (no e/q tags) -> `isolatedRing` (promoted on reference)
+   * 3. Unlinked one-way posts (parent unknown AND neither author is Rep>0 core) -> `unlinkedRing`
+   *    (promoted on reference; silently evaporates one-way spam without blacklists)
+   * 4. Connected / core-linked posts -> promoted directly into bounded `MemoryStore`
    */
   ingestRawEvent(ev: RawNostrEvent, relayUrl: string): void {
     if (!ev || ev.kind !== 1) return;
@@ -272,7 +239,7 @@ export class ServerIngestor {
     const id = ev.id.toLowerCase();
     const pubkey = ev.pubkey.toLowerCase();
 
-    // Update relay cursor tracking and mark this relay dirty for the next batched flush
+    // Update relay cursor tracking
     const prevNew = this.relayNewestTs.get(relayUrl);
     if (prevNew === undefined || ev.created_at > prevNew) {
       this.relayNewestTs.set(relayUrl, ev.created_at);
@@ -285,18 +252,25 @@ export class ServerIngestor {
     if (prevOld === undefined || ev.created_at < prevOld) {
       this.relayOldestTs.set(relayUrl, ev.created_at);
     }
-    this.relayFetchedCount.set(relayUrl, (this.relayFetchedCount.get(relayUrl) ?? 0) + 1);
-    this.dirtyCursorRelays.add(relayUrl);
+    const fetched = (this.relayFetchedCount.get(relayUrl) ?? 0) + 1;
+    this.relayFetchedCount.set(relayUrl, fetched);
+    this.store.upsertRelayCursor({
+      relay_url: relayUrl,
+      newest_ts: this.relayNewestTs.get(relayUrl) ?? null,
+      oldest_ts: this.relayOldestTs.get(relayUrl) ?? null,
+      total_fetched: fetched,
+      updated_at: nowSec,
+    });
 
     const bucketTs = Math.floor(nowSec / 300) * 300;
 
-    // Fast in-memory deduplication across relays (avoids redundant SQLite UPDATEs & double-counted stats)
+    // Cross-relay deduplication
     if (this.seenEventIds.has(id)) {
       const ringItem = this.isolatedRing.get(id);
       if (ringItem && !ringItem.relays.includes(relayUrl)) {
         ringItem.relays.push(relayUrl);
       }
-      this.pendingStats.push({
+      this.store.recordStat({
         bucket_ts: bucketTs,
         total_received: 0,
         machine_dropped: 0,
@@ -305,14 +279,14 @@ export class ServerIngestor {
         quote_count: 0,
         duplicate_skipped: 1,
       });
-      this.scheduleFlush();
       return;
     }
     this.rememberSeenEvent(id);
 
-    // Physical size cap: protect SQLite and FTS5 trigram from huge non-conversational dumps
+    // Physical size cap
     if (ev.content.length > MAX_EVENT_CONTENT_CHARS) {
-      this.pendingStats.push({
+      this.pool.recordEcologySample(relayUrl, 'noise');
+      this.store.recordStat({
         bucket_ts: bucketTs,
         total_received: 1,
         machine_dropped: 0,
@@ -321,13 +295,13 @@ export class ServerIngestor {
         quote_count: 0,
         oversized_dropped: 1,
       });
-      this.scheduleFlush();
       return;
     }
 
-    // Protocol hygiene: drop only non-human machine payloads
+    // Machine payload drop
     if (isMachinePayload(ev.content)) {
-      this.pendingStats.push({
+      this.pool.recordEcologySample(relayUrl, 'noise');
+      this.store.recordStat({
         bucket_ts: bucketTs,
         total_received: 1,
         machine_dropped: 1,
@@ -335,28 +309,21 @@ export class ServerIngestor {
         reply_count: 0,
         quote_count: 0,
       });
-      this.scheduleFlush();
       return;
     }
 
     this.rememberAuthor(id, pubkey);
 
-    const normalizedRaw: RawNostrEvent = {
-      ...ev,
-      id,
-      pubkey,
-    };
+    const normalizedRaw: RawNostrEvent = { ...ev, id, pubkey };
     const extracted = extractReferences(normalizedRaw, this.knownEventAuthors);
     for (const edge of extracted.edges) {
       if (!edge.dst_pubkey) {
         const resolved = this.lookupAuthor(edge.dst_event_id);
-        if (resolved) {
-          edge.dst_pubkey = resolved;
-        }
+        if (resolved) edge.dst_pubkey = resolved;
       }
     }
-    const isIsolated: 0 | 1 = extracted.edges.length === 0 ? 1 : 0;
 
+    const isIsolated: 0 | 1 = extracted.edges.length === 0 ? 1 : 0;
     const storedEvent: StoredEvent = {
       id,
       pubkey,
@@ -372,174 +339,171 @@ export class ServerIngestor {
       ingested_at: nowSec,
     };
 
-    this.pendingStats.push({
-      bucket_ts: bucketTs,
-      total_received: 1,
-      machine_dropped: 0,
-      isolated_count: isIsolated,
-      reply_count: extracted.hasReply ? 1 : 0,
-      quote_count: extracted.hasQuote ? 1 : 0,
-    });
-
+    // Stage 1a: Isolated standalone posts -> memory ring (neutral for relay ecology)
     if (isIsolated === 1) {
+      this.pool.recordEcologySample(relayUrl, 'neutral');
       this.putIsolatedRing(storedEvent);
-      this.scheduleFlush();
+      this.store.recordStat({
+        bucket_ts: bucketTs,
+        total_received: 1,
+        machine_dropped: 0,
+        isolated_count: 1,
+        reply_count: 0,
+        quote_count: 0,
+      });
       return;
     }
 
-    // Promote any referenced parent still held in the isolated ring buffer
+    const cappedHashtags = extracted.hashtags.slice(0, MAX_EVENT_HASHTAGS);
+
+    // Check topology admission: is this event connected to any known event or Rep>0 core author?
+    let hasKnownParent = false;
+    let touchesCoreAuthor = this.store.isCoreAuthor(pubkey);
+    let hasKnownCrossAuthorHint = false;
+
     for (const edge of extracted.edges) {
-      const parent = this.isolatedRing.get(edge.dst_event_id);
-      if (parent) {
-        this.isolatedRing.delete(edge.dst_event_id);
-        this.promotedFromIsolatedCount += 1;
-        this.pendingEvents.push({
-          ...parent,
-          is_isolated: 0,
-        });
+      if (
+        this.store.hasHotEvent(edge.dst_event_id) ||
+        this.isolatedRing.has(edge.dst_event_id) ||
+        this.unlinkedRing.has(edge.dst_event_id)
+      ) {
+        hasKnownParent = true;
+      }
+      if (edge.dst_pubkey) {
+        if (this.store.isCoreAuthor(edge.dst_pubkey)) {
+          touchesCoreAuthor = true;
+        }
+        if (edge.dst_pubkey !== pubkey) {
+          hasKnownCrossAuthorHint = true;
+        }
       }
     }
 
-    this.pendingEvents.push(storedEvent);
-    for (const edge of extracted.edges) {
-      this.pendingEdges.push(edge);
-    }
-    for (const tag of extracted.hashtags.slice(0, MAX_EVENT_HASHTAGS)) {
-      this.pendingHashtags.push(tag);
+    // Cold-start grace: before initial core Rep(v) is populated, admit events that carry a known cross-author dst_pubkey
+    const coldStartAdmit =
+      this.store.getCoreAuthorCount() === 0 &&
+      this.store.getHotEventCount() < COLD_START_HOT_THRESHOLD &&
+      hasKnownCrossAuthorHint;
+
+    if (!hasKnownParent && !touchesCoreAuthor && !coldStartAdmit) {
+      // Stage 1b: Hold unlinked one-way reference in memory ring (counts as noise for Layer 0 relay ecology)
+      this.pool.recordEcologySample(relayUrl, 'noise');
+      this.putUnlinkedRing({
+        event: storedEvent,
+        edges: extracted.edges,
+        hashtags: cappedHashtags,
+      });
+      this.store.recordStat({
+        bucket_ts: bucketTs,
+        total_received: 1,
+        machine_dropped: 0,
+        isolated_count: 0,
+        unlinked_held: 1,
+        reply_count: extracted.hasReply ? 1 : 0,
+        quote_count: extracted.hasQuote ? 1 : 0,
+      });
+      return;
     }
 
-    if (this.pendingEvents.length + this.pendingEdges.length >= FLUSH_BATCH_THRESHOLD) {
-      this.flushNow();
-    } else {
-      this.scheduleFlush();
+    // Promoted! Pull any referenced parents out of isolatedRing / unlinkedRing first
+    for (const edge of extracted.edges) {
+      const isoParent = this.isolatedRing.get(edge.dst_event_id);
+      if (isoParent) {
+        this.isolatedRing.delete(edge.dst_event_id);
+        this.promotedFromIsolatedCount += 1;
+        this.store.upsertEventWithEdges({ ...isoParent, is_isolated: 0 }, [], []);
+      }
+      const unlinkedParent = this.unlinkedRing.get(edge.dst_event_id);
+      if (unlinkedParent) {
+        this.unlinkedRing.delete(edge.dst_event_id);
+        this.promotedFromUnlinkedCount += 1;
+        this.store.upsertEventWithEdges(
+          unlinkedParent.event,
+          unlinkedParent.edges,
+          unlinkedParent.hashtags,
+        );
+      }
     }
+
+    this.store.upsertEventWithEdges(storedEvent, extracted.edges, cappedHashtags);
+    this.pool.recordEcologySample(relayUrl, 'signal');
+    this.store.recordStat({
+      bucket_ts: bucketTs,
+      total_received: 1,
+      machine_dropped: 0,
+      isolated_count: 0,
+      promoted_count: 1,
+      reply_count: extracted.hasReply ? 1 : 0,
+      quote_count: extracted.hasQuote ? 1 : 0,
+    });
   }
 
   private lookupAuthor(eventId: string): string | null {
     const cached = this.knownEventAuthors.get(eventId);
     if (cached) return cached;
-    const inRing = this.isolatedRing.get(eventId);
-    if (inRing) return inRing.pubkey;
-    const inDb = this.repo.getEventAuthor(eventId);
-    if (inDb) {
-      this.rememberAuthor(eventId, inDb);
-    }
-    return inDb;
+    const inIso = this.isolatedRing.get(eventId);
+    if (inIso) return inIso.pubkey;
+    const inUnlinked = this.unlinkedRing.get(eventId);
+    if (inUnlinked) return inUnlinked.event.pubkey;
+    const inStore = this.store.getEventAuthor(eventId);
+    if (inStore) this.rememberAuthor(eventId, inStore);
+    return inStore;
   }
 
   private rememberAuthor(eventId: string, pubkey: string): void {
     if (this.knownEventAuthors.has(eventId)) return;
     this.knownEventAuthors.set(eventId, pubkey);
     if (this.knownEventAuthors.size > MAX_KNOWN_AUTHORS) {
-      const oldestKey = this.knownEventAuthors.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.knownEventAuthors.delete(oldestKey);
-      }
+      const oldest = this.knownEventAuthors.keys().next().value;
+      if (oldest !== undefined) this.knownEventAuthors.delete(oldest);
     }
   }
 
   private rememberSeenEvent(eventId: string): void {
     this.seenEventIds.add(eventId);
     if (this.seenEventIds.size > MAX_SEEN_EVENT_IDS) {
-      const oldestKey = this.seenEventIds.values().next().value;
-      if (oldestKey !== undefined) {
-        this.seenEventIds.delete(oldestKey);
-      }
+      const oldest = this.seenEventIds.values().next().value;
+      if (oldest !== undefined) this.seenEventIds.delete(oldest);
     }
   }
 
   private putIsolatedRing(ev: StoredEvent): void {
     const existing = this.isolatedRing.get(ev.id);
     if (existing) {
-      const merged = new Set([...existing.relays, ...ev.relays]);
-      existing.relays = Array.from(merged);
+      if (!existing.relays.includes(ev.relays[0])) {
+        existing.relays.push(...ev.relays);
+      }
       this.isolatedRing.delete(ev.id);
       this.isolatedRing.set(ev.id, existing);
       return;
     }
     this.isolatedRing.set(ev.id, ev);
     if (this.isolatedRing.size > this.isolatedRingSize) {
-      const oldestKey = this.isolatedRing.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.isolatedRing.delete(oldestKey);
-      }
+      const oldest = this.isolatedRing.keys().next().value;
+      if (oldest !== undefined) this.isolatedRing.delete(oldest);
     }
   }
 
-  private scheduleFlush(): void {
-    if (this.flushTimer !== null) return;
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = null;
-      this.flushNow();
-    }, FLUSH_INTERVAL_MS);
+  private putUnlinkedRing(entry: HeldUnlinkedEntry): void {
+    if (this.unlinkedRing.has(entry.event.id)) {
+      this.unlinkedRing.delete(entry.event.id);
+    }
+    this.unlinkedRing.set(entry.event.id, entry);
+    if (this.unlinkedRing.size > this.unlinkedRingSize) {
+      const oldest = this.unlinkedRing.keys().next().value;
+      if (oldest !== undefined) this.unlinkedRing.delete(oldest);
+    }
   }
 
-  flushNow(): void {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-
-    const events = this.pendingEvents.splice(0, this.pendingEvents.length);
-    const edges = this.pendingEdges.splice(0, this.pendingEdges.length);
-    const hashtags = this.pendingHashtags.splice(0, this.pendingHashtags.length);
-    const stats = this.pendingStats.splice(0, this.pendingStats.length);
-
+  runPrune(): void {
     const nowSec = Math.floor(Date.now() / 1000);
-    const dirtyCursors: RelayCursor[] = [];
-    for (const url of this.dirtyCursorRelays) {
-      const fetched = this.relayFetchedCount.get(url);
-      if (fetched !== undefined && fetched > 0) {
-        dirtyCursors.push({
-          relay_url: url,
-          newest_ts: this.relayNewestTs.get(url) ?? null,
-          oldest_ts: this.relayOldestTs.get(url) ?? null,
-          total_fetched: fetched,
-          updated_at: nowSec,
-        });
-      }
-    }
-    this.dirtyCursorRelays.clear();
-
-    if (
-      events.length > 0 ||
-      edges.length > 0 ||
-      hashtags.length > 0 ||
-      stats.length > 0 ||
-      dirtyCursors.length > 0
-    ) {
-      try {
-        const res = this.repo.upsertNormalizedBatch(
-          events,
-          edges,
-          hashtags,
-          stats,
-          dirtyCursors,
-        );
-        this.lastFlushAt = nowSec;
-        if (res.newEvents > 0 || res.newEdges > 0 || res.patchedEdgeTargets > 0) {
-          this.ingestSeq += 1;
-        }
-      } catch (err) {
-        console.error('[ingestor] Failed to flush batch to SQLite:', err);
-      }
-    }
-  }
-
-  private runPrune(): void {
-    const nowSec = Math.floor(Date.now() / 1000);
-    try {
-      const result = this.repo.pruneExpired(nowSec, this.retentionDays);
-      this.lastPruneAt = nowSec;
-      this.lastPruneResult = result;
-      if (result.prunedEvents > 0 || result.prunedEdges > 0) {
-        this.ingestSeq += 1;
-        console.log(
-          `[pruner] Pruned >${this.retentionDays}d data: events=${result.prunedEvents}, edges=${result.prunedEdges}, hashtags=${result.prunedHashtags}`,
-        );
-      }
-    } catch (err) {
-      console.error('[pruner] Failed to prune expired records:', err);
+    const result = this.store.prune(nowSec, this.retentionDays);
+    this.lastPruneAt = nowSec;
+    this.lastPruneResult = result;
+    if (result.prunedHotEvents > 0 || result.prunedDailyPairDays > 0) {
+      console.log(
+        `[pruner] Pruned in-memory store: hotEvents=${result.prunedHotEvents}, hotEdges=${result.prunedHotEdges}, pairDays=${result.prunedDailyPairDays}, authors=${result.prunedAuthors}`,
+      );
     }
   }
 }

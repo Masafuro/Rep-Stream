@@ -1305,6 +1305,29 @@ body,
   color: var(--danger);
 }
 
+.ecology-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 2px;
+  letter-spacing: 0.03em;
+}
+
+.ecology-active {
+  color: var(--green-url);
+  border: 1px solid var(--green-url);
+}
+
+.ecology-probation {
+  color: #b45309;
+  border: 1px solid #d97706;
+}
+
+.ecology-quarantined {
+  color: var(--danger);
+  border: 1px solid var(--danger);
+}
+
 /* Responsive */
 @media (max-width: 820px) {
   .serp-search-row {

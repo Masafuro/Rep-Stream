@@ -7,10 +7,9 @@ import { isHex64 } from '../src/core/references';
 import type { MathParams, ModelId, RegionFilter, TimeWindow } from '../src/core/types';
 import { ServerBackfiller } from './backfiller';
 import { loadServerConfig, type ServerConfig } from './config';
-import type { AuthorSortKey, EventRepository } from './db/repository';
-import { SqliteEventRepository } from './db/sqliteRepository';
 import { ServerIngestor } from './ingestor';
 import { resolveDefaultParams, ServerScorer } from './scorer';
+import { type AuthorSortKey, MemoryStore } from './store/memoryStore';
 
 const IMMUTABLE_ASSET_RE = /^\/assets\//;
 const REVALIDATE_PWA_RE = /^\/(sw\.js|registerSW\.js|manifest\.webmanifest|workbox-.*\.js)$/;
@@ -44,17 +43,17 @@ function parseBoolFlag(raw: string | undefined, fallback: boolean): boolean | nu
   return null;
 }
 
-const bytesToMb = (bytes: number) => Number((bytes / (1024 * 1024)).toFixed(2));
+const bytesToMb = (bytes: number) => Number((bytes / (1024 * 1024)).toFixed(1));
 
 export function createApp(options: {
   config: ServerConfig;
-  repo: EventRepository;
+  store: MemoryStore;
   ingestor: ServerIngestor;
   scorer: ServerScorer;
   backfiller: ServerBackfiller;
   startedAtSec: number;
 }): Hono {
-  const { config, repo, ingestor, scorer, backfiller, startedAtSec } = options;
+  const { config, store, ingestor, scorer, backfiller, startedAtSec } = options;
   const app = new Hono();
 
   const ipTimestamps = new Map<string, number[]>();
@@ -69,18 +68,18 @@ export function createApp(options: {
     c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   });
 
-  // Liveness check (process alive)
+  // Liveness check
   app.get('/healthz', (c) => {
     c.header('Cache-Control', 'no-store');
     return c.text('ok\n', 200);
   });
 
-  // Readiness check (relay connectivity)
+  // Readiness check (non-quarantined relay connectivity)
   app.get('/readyz', (c) => {
     const nowSec = Math.floor(Date.now() / 1000);
     const uptimeSec = Math.max(0, nowSec - startedAtSec);
-    const storage = repo.getStorageSummary(nowSec);
-    const health = ingestor.computeHealth(uptimeSec, storage.recent30mReceived);
+    const summary = store.getSummary(nowSec);
+    const health = ingestor.computeHealth(uptimeSec, summary.recent30mReceived);
     c.header('Cache-Control', 'no-store');
     if (health === 'down') {
       return c.json({ status: 'down', health }, 503);
@@ -88,14 +87,15 @@ export function createApp(options: {
     return c.json({ status: 'ok', health }, 200);
   });
 
-  // Public read-only telemetry (no secrets, no filesystem paths, no env vars)
+  // Public read-only telemetry (zero-disk v3)
   app.get('/api/status', (c) => {
     const nowSec = Math.floor(Date.now() / 1000);
     const uptimeSec = Math.max(0, nowSec - startedAtSec);
-    const storage = repo.getStorageSummary(nowSec);
+    const summary = store.getSummary(nowSec);
     const ingestStatus = ingestor.getStatus();
     const scorerStatus = scorer.getStatus();
-    const health = ingestor.computeHealth(uptimeSec, storage.recent30mReceived);
+    const health = ingestor.computeHealth(uptimeSec, summary.recent30mReceived);
+    const mem = process.memoryUsage();
 
     const calcRate = (num: number, den: number) =>
       den > 0 ? Number(((num / den) * 100).toFixed(2)) : 0;
@@ -103,30 +103,37 @@ export function createApp(options: {
     c.header('Cache-Control', 'no-store');
     return c.json({
       service: 'repstream',
-      phase: 'v2',
+      phase: 'v3',
+      storageMode: 'memory-only (zero-disk)',
       health,
       nowTs: nowSec,
       uptimeSec,
+      memory: {
+        rssMb: bytesToMb(mem.rss),
+        heapUsedMb: bytesToMb(mem.heapUsed),
+      },
       policy: {
         retentionDays: config.retentionDays,
-        isolatedStrategy: 'memory-ring-promote-on-ref',
-        humanSpamGate: 'none (pure math + physical size cap)',
+        isolatedStrategy: 'two-stage-memory-ring (isolated + unlinked)',
+        humanSpamGate: 'none (pure math + relay ecology)',
       },
       storage: {
-        totalEvents: storage.totalEvents,
-        streamEvents: storage.streamEvents,
-        backfillEvents: storage.backfillEvents,
-        totalEdges: storage.totalEdges,
-        streamAuthors: storage.streamAuthors,
-        totalAuthors: storage.totalAuthors,
-        totalProfiles: storage.totalProfiles,
-        streamEarliestTs: storage.streamEarliestTs,
-        streamLatestTs: storage.streamLatestTs,
-        earliestTs: storage.earliestTs,
-        latestTs: storage.latestTs,
-        dbMainMb: bytesToMb(storage.dbMainBytes),
-        dbWalMb: bytesToMb(storage.dbWalBytes),
-        dbSizeMb: bytesToMb(storage.dbSizeBytes),
+        hotEvents: summary.hotEvents,
+        totalEvents: summary.hotEvents,
+        streamEvents: summary.streamEvents,
+        backfillEvents: summary.backfillEvents,
+        pinnedEvents: summary.pinnedEvents,
+        hotEventsCap: summary.hotEventsCap,
+        totalEdges: summary.totalEdges,
+        dailyPairCount: summary.dailyPairCount,
+        streamAuthors: summary.streamAuthors,
+        graphAuthors: summary.graphAuthors,
+        totalAuthors: summary.streamAuthors,
+        totalProfiles: summary.totalProfiles,
+        streamEarliestTs: summary.streamEarliestTs,
+        streamLatestTs: summary.streamLatestTs,
+        earliestTs: summary.streamEarliestTs,
+        latestTs: summary.streamLatestTs,
       },
       scorer: scorerStatus,
       ingest: {
@@ -134,31 +141,32 @@ export function createApp(options: {
         bootstrapping: ingestStatus.bootstrapping,
         isolatedBufferCount: ingestStatus.isolatedBufferCount,
         isolatedBufferCapacity: ingestStatus.isolatedBufferCapacity,
+        unlinkedBufferCount: ingestStatus.unlinkedBufferCount,
+        unlinkedBufferCapacity: ingestStatus.unlinkedBufferCapacity,
         promotedFromIsolatedCount: ingestStatus.promotedFromIsolatedCount,
-        ingestSeq: ingestStatus.ingestSeq,
-        lastFlushAt: ingestStatus.lastFlushAt,
+        promotedFromUnlinkedCount: ingestStatus.promotedFromUnlinkedCount,
         lastPruneAt: ingestStatus.lastPruneAt,
         lastPruneResult: ingestStatus.lastPruneResult,
         recent1h: {
-          ...storage.recent1h,
+          ...summary.recent1h,
           machineDropRatePct: calcRate(
-            storage.recent1h.machineDropped,
-            storage.recent1h.totalReceived,
+            summary.recent1h.machineDropped,
+            summary.recent1h.totalReceived,
           ),
           isolatedRatePct: calcRate(
-            storage.recent1h.isolatedCount,
-            storage.recent1h.totalReceived,
+            summary.recent1h.isolatedCount,
+            summary.recent1h.totalReceived,
           ),
         },
         recent24h: {
-          ...storage.recent24h,
+          ...summary.recent24h,
           machineDropRatePct: calcRate(
-            storage.recent24h.machineDropped,
-            storage.recent24h.totalReceived,
+            summary.recent24h.machineDropped,
+            summary.recent24h.totalReceived,
           ),
           isolatedRatePct: calcRate(
-            storage.recent24h.isolatedCount,
-            storage.recent24h.totalReceived,
+            summary.recent24h.isolatedCount,
+            summary.recent24h.totalReceived,
           ),
         },
       },
@@ -264,7 +272,7 @@ export function createApp(options: {
     return c.json(detail, 200);
   });
 
-  // On-demand polite backfill for a specific front (503 when relays unavailable, rate-limited + cooldown)
+  // On-demand polite backfill for a specific front
   app.post('/api/fronts/:id/backfill', async (c) => {
     c.header('Cache-Control', 'no-store');
     const id = c.req.param('id').toLowerCase();
@@ -272,7 +280,6 @@ export function createApp(options: {
       return c.json({ error: 'Invalid event/front ID (expected 64-char hex)' }, 400);
     }
 
-    // Fail transparently with 503 BEFORE consuming rate limit or cooldown when all relays are down
     if (!backfiller.hasHealthyRelays()) {
       return c.json(
         { error: 'Relays are currently unavailable. Please try again later.' },
@@ -337,7 +344,7 @@ export function createApp(options: {
     ]);
 
     if (foundEvents > 0) {
-      void scorer.scheduleCompute('short', true);
+      scorer.recompute('short');
     } else if (foundProfiles > 0) {
       scorer.refreshProfiles();
     }
@@ -373,14 +380,14 @@ export function createApp(options: {
 
     const authors = scorer.getTopAuthors(sort, limit);
     const profiles: Record<string, unknown> = {};
-    for (const p of repo.getProfilesByPubkeys(authors.map((a) => a.pubkey))) {
+    for (const p of store.getProfilesByPubkeys(authors.map((a) => a.pubkey))) {
       profiles[p.pubkey] = p;
     }
 
     return c.json({ authors, profiles }, 200);
   });
 
-  // Single author Read-Only lookup (for showing own Rep(v) in account sheet)
+  // Single author Read-Only lookup
   app.get('/api/authors/:pubkey', (c) => {
     c.header('Cache-Control', 'no-store');
     const pubkey = c.req.param('pubkey').toLowerCase();
@@ -388,8 +395,8 @@ export function createApp(options: {
       return c.json({ error: 'Invalid pubkey (expected 64-char hex)' }, 400);
     }
 
-    const metrics = repo.getAuthorMetric(pubkey);
-    const profiles = repo.getProfilesByPubkeys([pubkey]);
+    const metrics = store.getAuthorMetric(pubkey);
+    const profiles = store.getProfilesByPubkeys([pubkey]);
     return c.json({
       pubkey,
       metrics,
@@ -397,7 +404,7 @@ export function createApp(options: {
     });
   });
 
-  // Explicit 404 JSON for unknown /api/* routes (never fall back to index.html)
+  // Explicit 404 JSON for unknown /api/* routes
   app.all('/api/*', (c) => {
     c.header('Cache-Control', 'no-store');
     return c.json({ error: 'Not Found' }, 404);
@@ -425,7 +432,7 @@ export function createApp(options: {
 
   app.use('*', serveStatic({ root: staticRoot }));
 
-  // SPA fallback for client-side routes
+  // SPA fallback
   app.get('*', (c) => {
     c.header('Cache-Control', 'no-cache');
     if (fs.existsSync(indexHtmlPath)) {
@@ -442,23 +449,18 @@ async function main() {
   const config = loadServerConfig();
   const startedAtSec = Math.floor(Date.now() / 1000);
 
-  const repo = new SqliteEventRepository(config.dbPath);
+  const store = new MemoryStore({ maxHotEvents: config.maxHotEvents });
   const ingestor = new ServerIngestor({
-    repo,
+    store,
     relays: config.relays,
     retentionDays: config.retentionDays,
     isolatedRingSize: config.isolatedRingSize,
+    unlinkedRingSize: config.unlinkedRingSize,
   });
-  let backfillerRef: ServerBackfiller | null = null;
-  const scorer = new ServerScorer({
-    repo,
-    dbPath: config.dbPath,
-    getChangeSeq: () => ingestor.getIngestSeq() + (backfillerRef?.getBackfillSeq() ?? 0),
-  });
-  const backfiller = new ServerBackfiller({ repo, ingestor, scorer });
-  backfillerRef = backfiller;
+  const scorer = new ServerScorer({ store });
+  const backfiller = new ServerBackfiller({ store, ingestor, scorer });
 
-  const app = createApp({ config, repo, ingestor, scorer, backfiller, startedAtSec });
+  const app = createApp({ config, store, ingestor, scorer, backfiller, startedAtSec });
 
   await ingestor.start();
   scorer.start();
@@ -472,7 +474,7 @@ async function main() {
     },
     (info) => {
       console.log(
-        `[repstream] Server listening on http://${info.address}:${info.port} (phase=v2, retention=${config.retentionDays}d, relays=${config.relays.filter((r) => r.enabled).length})`,
+        `[repstream] Server listening on http://${info.address}:${info.port} (phase=v3, mode=zero-disk, retention=${config.retentionDays}d, hotCap=${config.maxHotEvents}, relays=${config.relays.filter((r) => r.enabled).length})`,
       );
     },
   );
@@ -486,12 +488,11 @@ async function main() {
     try {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
-        setTimeout(resolve, 5000).unref();
+        setTimeout(resolve, 3000).unref();
       });
       backfiller.stop();
       scorer.stop();
       await ingestor.stop();
-      repo.close();
       console.log('[repstream] Graceful shutdown complete.');
       process.exit(0);
     } catch (err) {
@@ -508,7 +509,6 @@ async function main() {
   });
 }
 
-// Only start HTTP server when executed directly (not imported by tests)
 const isDirectRun =
   typeof process.argv[1] === 'string' &&
   (process.argv[1].endsWith('index.ts') || process.argv[1].endsWith('index.js'));

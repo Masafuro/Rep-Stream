@@ -162,6 +162,14 @@ export class RelayConnection {
     this.transition('closed', 'manual_disconnect');
   }
 
+  /** Pause connection (e.g. during Layer 0 quarantine) while preserving persistent subscriptions */
+  pause(reason = 'quarantined'): void {
+    this.shouldReconnect = false;
+    this.clearReconnectTimer();
+    this.teardownSocket();
+    this.transition('closed', reason);
+  }
+
   /** Force immediate teardown and reconnect while keeping persistent subscriptions */
   forceReconnect(reason: string): void {
     if (!this.shouldReconnect) return;

@@ -1,6 +1,3 @@
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { Worker } from 'node:worker_threads';
 import { extractFronts } from '../src/core/fronts';
 import { computeAuthorMetricsFromAggregates } from '../src/core/pagerank';
 import { parseSearchTerms } from '../src/core/search';
@@ -18,14 +15,13 @@ import {
   type TimeWindow,
   type TrendingTerm,
 } from '../src/core/types';
-import type { AuthorSortKey, EventRepository } from './db/repository';
 import {
   computeScorerSnapshot,
-  hydrateFrontSnippets,
   PRESET_LIMIT,
   resolveDefaultParams,
   type ComputedSnapshot,
 } from './scorerCompute';
+import type { AuthorSortKey, MemoryStore } from './store/memoryStore';
 
 export { resolveDefaultParams };
 
@@ -72,10 +68,8 @@ export interface ScorerStatus {
   computedAt: number | null;
   lastComputeMs: number;
   lastScope: 'short' | 'full' | null;
-  workerEnabled: boolean;
   cachedEvents: number;
   cachedEdges: number;
-  cachedAuthors: number;
   graphAuthors: number;
   cachedFronts: number;
   skippedIdleTicks: number;
@@ -86,23 +80,16 @@ interface CachedQueryEntry {
   value: FrontQueryResponse;
 }
 
-function resolveWorkerScriptPath(): string | null {
-  try {
-    const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    return path.join(currentDir, 'scorerWorker.js');
-  } catch {
-    return null;
-  }
-}
-
+/**
+ * Single-threaded, dirty-driven in-memory Scorer for RepStream v3.
+ * Because `MemoryStore` is strictly bounded (<=15k hot events, <=80k daily pairs),
+ * full PageRank + front extraction completes in <50ms directly in memory with zero worker threads.
+ */
 export class ServerScorer {
-  private readonly repo: EventRepository;
-  private readonly dbPath: string | null;
+  private readonly store: MemoryStore;
   private readonly tickIntervalMs: number;
   private readonly fullMinIntervalMs: number;
-  private readonly getChangeSeq?: () => number;
 
-  private authorMetrics = new Map<string, AuthorMetrics>();
   private totalEvents = 0;
   private totalEdges = 0;
   private earliestTs: number | null = null;
@@ -110,7 +97,6 @@ export class ServerScorer {
   private computedAt: number | null = null;
   private lastComputeMs = 0;
   private lastScope: 'short' | 'full' | null = null;
-  private workerEnabled = false;
   private skippedIdleTicks = 0;
   private lastComputedSeq: number | null = null;
   private lastFullAtMs = 0;
@@ -122,37 +108,29 @@ export class ServerScorer {
 
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
-  private activeWorker: Worker | null = null;
-  private computing = false;
   private stopped = false;
 
   constructor(options: {
-    repo: EventRepository;
-    dbPath?: string;
+    store: MemoryStore;
     tickIntervalMs?: number;
     fullMinIntervalMs?: number;
-    getChangeSeq?: () => number;
   }) {
-    this.repo = options.repo;
-    this.dbPath = options.dbPath && options.dbPath !== ':memory:' ? options.dbPath : null;
+    this.store = options.store;
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
     this.fullMinIntervalMs = options.fullMinIntervalMs ?? DEFAULT_FULL_MIN_INTERVAL_MS;
-    this.getChangeSeq = options.getChangeSeq;
   }
 
   start(): void {
     if (this.loopTimer !== null || this.initialTimer !== null) return;
     this.stopped = false;
 
-    // Warm immediately for already-persisted data, then run one post-bootstrap refresh, then enter single serial loop
-    void this.scheduleCompute('full', true);
+    // Warm once after initial relay bootstrap, then enter dirty-driven serial loop
     this.initialTimer = setTimeout(() => {
       this.initialTimer = null;
       if (this.stopped) return;
-      void this.runScheduledTick(true).finally(() => {
-        this.scheduleNextTick();
-      });
-    }, 8_000);
+      this.runScheduledTick(true);
+      this.scheduleNextTick();
+    }, 6_000);
   }
 
   stop(): void {
@@ -165,10 +143,6 @@ export class ServerScorer {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
-    if (this.activeWorker) {
-      void this.activeWorker.terminate();
-      this.activeWorker = null;
-    }
   }
 
   getStatus(): ScorerStatus {
@@ -176,24 +150,21 @@ export class ServerScorer {
       computedAt: this.computedAt,
       lastComputeMs: this.lastComputeMs,
       lastScope: this.lastScope,
-      workerEnabled: this.workerEnabled,
       cachedEvents: this.totalEvents,
       cachedEdges: this.totalEdges,
-      cachedAuthors: this.authorMetrics.size,
-      graphAuthors: this.authorMetrics.size,
+      graphAuthors: this.store.getAuthorMetricsMap().size,
       cachedFronts: this.frontById.size,
       skippedIdleTicks: this.skippedIdleTicks,
     };
   }
 
   /**
-   * Single serial scheduler tick: skips completely when no new events/edges arrived since last run.
+   * Single serial scheduler tick: skips completely (0 CPU) when MemoryStore changeSeq has not advanced.
    */
-  async runScheduledTick(forceFull = false): Promise<boolean> {
+  runScheduledTick(forceFull = false): boolean {
     if (this.stopped) return false;
-
-    const currentSeq = this.getChangeSeq ? this.getChangeSeq() : null;
-    if (!forceFull && currentSeq !== null && this.lastComputedSeq !== null && currentSeq === this.lastComputedSeq) {
+    const currentSeq = this.store.getChangeSeq();
+    if (!forceFull && this.lastComputedSeq !== null && currentSeq === this.lastComputedSeq) {
       this.skippedIdleTicks += 1;
       return false;
     }
@@ -204,7 +175,7 @@ export class ServerScorer {
       this.lastFullAtMs === 0 ||
       nowMs - this.lastFullAtMs >= this.fullMinIntervalMs;
 
-    await this.scheduleCompute(shouldRunFull ? 'full' : 'short', false);
+    this.recompute(shouldRunFull ? 'full' : 'short');
     return true;
   }
 
@@ -213,125 +184,18 @@ export class ServerScorer {
     this.loopTimer = setTimeout(() => {
       this.loopTimer = null;
       if (this.stopped) return;
-      void this.runScheduledTick(false).finally(() => {
-        this.scheduleNextTick();
-      });
+      this.runScheduledTick(false);
+      this.scheduleNextTick();
     }, this.tickIntervalMs);
   }
 
-  /** Synchronous recompute (used directly by tests and inline fallback) */
   recompute(scope: 'short' | 'full' = 'full'): void {
-    const seqBefore = this.getChangeSeq ? this.getChangeSeq() : null;
-    const snap = computeScorerSnapshot(this.repo, {
-      scope,
-      existingAuthorMetrics: this.authorMetrics,
-    });
+    const seqBefore = this.store.getChangeSeq();
+    const snap = computeScorerSnapshot(this.store, { scope });
     this.applySnapshot(snap, seqBefore);
   }
 
-  /** Offload heavy snapshot recomputation to worker_threads when running from built JS + file DB */
-  async scheduleCompute(scope: 'short' | 'full', force = false): Promise<void> {
-    if (this.stopped || this.computing) return;
-    const seqBefore = this.getChangeSeq ? this.getChangeSeq() : null;
-    if (!force && seqBefore !== null && this.lastComputedSeq !== null && seqBefore === this.lastComputedSeq) {
-      this.skippedIdleTicks += 1;
-      return;
-    }
-
-    this.computing = true;
-
-    try {
-      const workerScript = this.dbPath ? resolveWorkerScriptPath() : null;
-      if (this.dbPath && workerScript) {
-        try {
-          const snap = await this.runInWorker(workerScript, this.dbPath, scope);
-          this.workerEnabled = true;
-          if (!this.stopped) {
-            this.applySnapshot(snap, seqBefore);
-          }
-          return;
-        } catch (err) {
-          this.workerEnabled = false;
-          if (process.env.NODE_ENV === 'production') {
-            console.warn('[scorer] Worker thread failed, falling back to inline compute:', err);
-          }
-        }
-      }
-
-      if (!this.stopped) {
-        const snap = computeScorerSnapshot(this.repo, {
-          scope,
-          existingAuthorMetrics: this.authorMetrics,
-        });
-        this.applySnapshot(snap, seqBefore);
-      }
-    } finally {
-      this.computing = false;
-    }
-  }
-
-  private runInWorker(
-    workerScript: string,
-    dbPath: string,
-    scope: 'short' | 'full',
-  ): Promise<ComputedSnapshot> {
-    return new Promise((resolve, reject) => {
-      const worker = new Worker(workerScript, {
-        workerData: {
-          dbPath,
-          scope,
-          existingAuthorMetrics:
-            scope === 'short' ? Array.from(this.authorMetrics.values()) : undefined,
-        },
-      });
-      this.activeWorker = worker;
-      let settled = false;
-
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (this.activeWorker === worker) {
-          this.activeWorker = null;
-        }
-        fn();
-      };
-
-      worker.once(
-        'message',
-        (msg: { ok: true; snapshot: ComputedSnapshot } | { ok: false; error: string }) => {
-          finish(() => {
-            if (msg.ok) resolve(msg.snapshot);
-            else reject(new Error(msg.error));
-          });
-        },
-      );
-
-      worker.once('error', (err) => {
-        finish(() => reject(err));
-      });
-
-      worker.once('exit', (code) => {
-        if (!settled && code !== 0) {
-          finish(() => reject(new Error(`Scorer worker exited with code ${code}`)));
-        }
-      });
-    });
-  }
-
-  private applySnapshot(snap: ComputedSnapshot, seqAtStart: number | null): void {
-    if (snap.authorMetrics) {
-      const nextAuthors = new Map<string, AuthorMetrics>();
-      for (const m of snap.authorMetrics) {
-        nextAuthors.set(m.pubkey, m);
-      }
-      this.authorMetrics = nextAuthors;
-      try {
-        this.repo.replaceAuthorMetrics(snap.authorMetrics);
-      } catch (err) {
-        console.error('[scorer] Failed to persist author_metrics:', err);
-      }
-    }
-
+  private applySnapshot(snap: ComputedSnapshot, seqAtStart: number): void {
     for (const [key, list] of Object.entries(snap.presets)) {
       this.presetCache.set(key, list);
     }
@@ -364,9 +228,7 @@ export class ServerScorer {
     if (snap.scope === 'full') {
       this.lastFullAtMs = Date.now();
     }
-    if (seqAtStart !== null) {
-      this.lastComputedSeq = seqAtStart;
-    }
+    this.lastComputedSeq = seqAtStart;
     this.queryCache.clear();
   }
 
@@ -392,6 +254,7 @@ export class ServerScorer {
       options.params.quote_merge === defaultParams.quote_merge;
 
     const presetKey = `${options.region}:${options.window}`;
+    const graphAuthors = this.store.getAuthorMetricsMap().size;
 
     // Fast path: O(1) preset cache hit
     if (
@@ -409,8 +272,8 @@ export class ServerScorer {
         stats: {
           totalEvents: this.totalEvents,
           totalEdges: this.totalEdges,
-          totalAuthors: this.authorMetrics.size,
-          graphAuthors: this.authorMetrics.size,
+          totalAuthors: graphAuthors,
+          graphAuthors,
           earliestTs: this.earliestTs,
           latestTs: this.latestTs,
           computeMs: Math.round(performance.now() - t0),
@@ -437,12 +300,12 @@ export class ServerScorer {
     const windowSec = WINDOW_SECONDS[options.window];
     const minTs = windowSec !== null ? Math.max(0, referenceTs - windowSec) : 0;
 
-    let metricsMap = this.authorMetrics;
+    let metricsMap = this.store.getAuthorMetricsMap();
     if (
       options.params.beta !== DEFAULT_MATH_PARAMS.beta ||
       options.params.bot_damp !== DEFAULT_MATH_PARAMS.bot_damp
     ) {
-      const agg = this.repo.getAuthorPairAggregates();
+      const agg = this.store.getAuthorGraphAggregates();
       const windowDays =
         agg.earliestTs !== null && agg.latestTs !== null
           ? Math.max(1, Math.min(14, Math.ceil((agg.latestTs - agg.earliestTs) / 86400)))
@@ -463,37 +326,29 @@ export class ServerScorer {
 
     if (trimmedQuery.length > 0) {
       const terms = parseSearchTerms(trimmedQuery);
-      const seedIds = this.repo.searchEventIdsByTerms(terms, minTs, 600);
+      const seedIds = this.store.searchEventIdsByTerms(terms, minTs, 600);
       if (seedIds.length === 0) {
         fronts = [];
       } else {
-        const hop1Edges = this.repo.getEdgesTouchingEventIds(seedIds);
+        const hop1Edges = this.store.getEdgesTouchingEventIds(seedIds);
         const idSet = new Set<string>(seedIds);
         for (const e of hop1Edges) {
           idSet.add(e.src_event_id);
           idSet.add(e.dst_event_id);
         }
-        const hop2Edges = this.repo.getEdgesTouchingEventIds(Array.from(idSet));
+        const hop2Edges = this.store.getEdgesTouchingEventIds(Array.from(idSet));
         for (const e of hop2Edges) {
           idSet.add(e.src_event_id);
           idSet.add(e.dst_event_id);
         }
 
-        const subEvents = this.repo.getEventsByIds(Array.from(idSet));
-        const subHashtags = this.repo.getHashtagsForEventIds(Array.from(idSet));
-        const hashtagsByEvent = new Map<string, string[]>();
-        for (const h of subHashtags) {
-          let arr = hashtagsByEvent.get(h.event_id);
-          if (!arr) {
-            arr = [];
-            hashtagsByEvent.set(h.event_id, arr);
-          }
-          arr.push(h.tag);
-        }
+        const idsArr = Array.from(idSet);
+        const subEvents = this.store.getEventsByIds(idsArr);
+        const hashtagsByEvent = this.store.getHashtagsMapForEventIds(idsArr);
 
         const authorPks = Array.from(new Set(subEvents.map((e) => e.pubkey)));
         const profMap = new Map<string, StoredProfile>();
-        for (const p of this.repo.getProfilesByPubkeys(authorPks)) {
+        for (const p of this.store.getProfilesByPubkeys(authorPks)) {
           profMap.set(p.pubkey, p);
         }
 
@@ -510,9 +365,9 @@ export class ServerScorer {
         });
       }
     } else {
-      const lightEvents = this.repo.getLightweightEventsSince(minTs);
-      const lightEdges = this.repo.getEdgesSince(minTs);
-      fronts = extractFronts(lightEvents, lightEdges, metricsMap, {
+      const hotEvents = this.store.getAllHotEvents();
+      const hotEdges = this.store.getAllHotEdges();
+      fronts = extractFronts(hotEvents, hotEdges, metricsMap, {
         window: options.window,
         region: options.region,
         model: options.model,
@@ -520,7 +375,6 @@ export class ServerScorer {
         limit: safeLimit,
         referenceTs,
       });
-      hydrateFrontSnippets(this.repo, fronts);
     }
 
     const response: FrontQueryResponse = {
@@ -562,14 +416,14 @@ export class ServerScorer {
 
     const seedIds = front ? [...front.eventIds] : [normalizedId];
 
-    const matchedEdges = this.repo.getEdgesTouchingEventIds(seedIds);
+    const matchedEdges = this.store.getEdgesTouchingEventIds(seedIds);
     const idSet = new Set<string>(seedIds);
     for (const e of matchedEdges) {
       idSet.add(e.src_event_id);
       idSet.add(e.dst_event_id);
     }
 
-    const events = this.repo.getEventsByIds(Array.from(idSet));
+    const events = this.store.getEventsByIds(Array.from(idSet));
     if (events.length === 0 && matchedEdges.length === 0 && !front) {
       return null;
     }
@@ -578,9 +432,7 @@ export class ServerScorer {
     const presentIds = new Set(events.map((e) => e.id));
     const missingSet = new Set<string>();
     const pubkeySet = new Set<string>();
-    for (const ev of events) {
-      pubkeySet.add(ev.pubkey);
-    }
+    for (const ev of events) pubkeySet.add(ev.pubkey);
     for (const edge of matchedEdges) {
       pubkeySet.add(edge.src_pubkey);
       if (edge.dst_pubkey) pubkeySet.add(edge.dst_pubkey);
@@ -594,13 +446,14 @@ export class ServerScorer {
 
     const pubkeys = Array.from(pubkeySet);
     const profiles: Record<string, StoredProfile> = {};
-    for (const p of this.repo.getProfilesByPubkeys(pubkeys)) {
+    for (const p of this.store.getProfilesByPubkeys(pubkeys)) {
       profiles[p.pubkey] = p;
     }
 
     const authorMetrics: Record<string, AuthorMetrics> = {};
+    const metricsMap = this.store.getAuthorMetricsMap();
     for (const pk of pubkeys) {
-      const m = this.authorMetrics.get(pk);
+      const m = metricsMap.get(pk);
       if (m) authorMetrics[pk] = m;
     }
 
@@ -615,7 +468,7 @@ export class ServerScorer {
   }
 
   getTopAuthors(sort: AuthorSortKey, limit: number): AuthorMetrics[] {
-    return this.repo.getTopAuthors(sort, limit);
+    return this.store.getTopAuthors(sort, limit);
   }
 
   getTopBackfillCandidates(): { missingEventIds: string[]; pubkeys: string[] } {
@@ -649,7 +502,7 @@ export class ServerScorer {
       }
     }
     const out: Record<string, StoredProfile> = {};
-    for (const p of this.repo.getProfilesByPubkeys(Array.from(pubkeys))) {
+    for (const p of this.store.getProfilesByPubkeys(Array.from(pubkeys))) {
       out[p.pubkey] = p;
     }
     return out;

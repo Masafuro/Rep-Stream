@@ -4,8 +4,16 @@ import {
   type RelayConnectionOptions,
   type ServerRelaySnapshot,
 } from './relayConnection';
+import {
+  RelayEcology,
+  type RelayEcologyOptions,
+  type RelayEcologySnapshot,
+  type RelaySampleKind,
+} from './relayEcology';
 
 export type ServiceHealth = 'healthy' | 'degraded' | 'down';
+
+export type ServerRelayWithEcologySnapshot = ServerRelaySnapshot & RelayEcologySnapshot;
 
 export interface RelayPoolOptions {
   relays: RelayConfig[];
@@ -17,6 +25,7 @@ export interface RelayPoolOptions {
   connectionDefaults?: Partial<
     Omit<RelayConnectionOptions, 'url' | 'label' | 'region' | 'enabled'>
   >;
+  ecologyOptions?: RelayEcologyOptions;
   logger?: (line: string) => void;
 }
 
@@ -27,12 +36,13 @@ const DEFAULT_CONNECTING_STUCK_MS = 30_000;
 const DEFAULT_BACKOFF_OVERDUE_MS = 30_000;
 
 /**
- * Manages the set of server-side RelayConnection instances and runs an
- * all-states watchdog so no relay can ever stall permanently in any state.
+ * Manages server-side RelayConnection instances, runs the all-states watchdog,
+ * and drives Layer 0 RelayEcology (automatic quarantine & probation re-testing).
  */
 export class RelayPool {
   private readonly configs: RelayConfig[];
   private readonly connections = new Map<string, RelayConnection>();
+  private readonly ecology: RelayEcology;
   private readonly watchdogIntervalMs: number;
   private readonly silentTimeoutGlobalMs: number;
   private readonly silentTimeoutJpMs: number;
@@ -55,6 +65,10 @@ export class RelayPool {
     this.backoffOverdueMs = options.backoffOverdueMs ?? DEFAULT_BACKOFF_OVERDUE_MS;
     this.connectionDefaults = options.connectionDefaults ?? {};
     this.log = options.logger ?? ((line) => console.log(line));
+    this.ecology = new RelayEcology(this.configs, {
+      ...options.ecologyOptions,
+      logger: this.log,
+    });
   }
 
   start(): void {
@@ -97,6 +111,14 @@ export class RelayPool {
     this.connections.clear();
   }
 
+  recordEcologySample(url: string, kind: RelaySampleKind, nowMs = Date.now()): void {
+    this.ecology.recordSample(url, kind, nowMs);
+  }
+
+  getEcology(): RelayEcology {
+    return this.ecology;
+  }
+
   getConnection(url: string): RelayConnection | undefined {
     return this.connections.get(url);
   }
@@ -106,18 +128,28 @@ export class RelayPool {
   }
 
   getOpenConnections(): RelayConnection[] {
-    return Array.from(this.connections.values()).filter((c) => c.isOpen());
+    return Array.from(this.connections.values()).filter(
+      (c) => c.isOpen() && this.ecology.getState(c.url) !== 'quarantined',
+    );
   }
 
   getEnabledCount(): number {
     return this.configs.filter((c) => c.enabled).length;
   }
 
-  getSnapshots(): ServerRelaySnapshot[] {
-    const now = Date.now();
+  getActiveRelayCount(): number {
+    return this.configs.filter(
+      (c) => c.enabled && this.ecology.getState(c.url) !== 'quarantined',
+    ).length;
+  }
+
+  getSnapshots(nowMs = Date.now()): ServerRelayWithEcologySnapshot[] {
     return this.configs.map((cfg) => {
       const conn = this.connections.get(cfg.url);
-      if (conn) return conn.getSnapshot();
+      const eco = this.ecology.getSnapshot(cfg.url, nowMs);
+      if (conn) {
+        return { ...conn.getSnapshot(), ...eco };
+      }
       return {
         url: cfg.url,
         label: cfg.label,
@@ -128,37 +160,53 @@ export class RelayPool {
         lastError: null,
         lastMessageAt: null,
         lastConnectedAt: null,
-        stateChangedAt: now,
+        stateChangedAt: nowMs,
         nextReconnectAt: null,
         consecutiveErrors: 0,
         reconnectCount: 0,
+        ...eco,
       };
     });
   }
 
   /**
-   * Compute 3-state service health from relay connectivity and recent ingest activity.
+   * Compute 3-state service health from non-quarantined (active/probation) relays.
+   * Intentionally quarantined noisy relays do NOT degrade overall service health.
    */
   computeHealth(uptimeSec: number, recent30mReceived: number): ServiceHealth {
-    const enabledCount = this.getEnabledCount();
-    if (enabledCount === 0) return 'healthy';
+    const activeTotal = this.getActiveRelayCount();
+    if (activeTotal === 0) return 'healthy';
 
     const openCount = this.getOpenConnections().length;
     if (openCount === 0) return 'down';
-    if (openCount < enabledCount) return 'degraded';
+    if (openCount < activeTotal) return 'degraded';
     if (uptimeSec >= 300 && recent30mReceived === 0) return 'degraded';
     return 'healthy';
   }
 
   /**
-   * Inspect EVERY enabled relay regardless of current state so no socket can remain stuck.
+   * Evaluate Layer 0 ecology transitions AND run the all-states connection watchdog.
    */
   runWatchdog(nowMs = Date.now()): string[] {
     if (!this.running) return [];
-    const recycled: string[] = [];
 
+    // 1. Evaluate Layer 0 relay natural selection
+    const transitions = this.ecology.evaluate(nowMs);
+    for (const tr of transitions) {
+      const conn = this.connections.get(tr.url);
+      if (!conn) continue;
+      if (tr.action === 'pause') {
+        conn.pause(`ecology:${tr.reason}`);
+      } else if (tr.action === 'resume') {
+        conn.connect();
+      }
+    }
+
+    // 2. Inspect all non-quarantined relays for stalls/hangs
+    const recycled: string[] = [];
     for (const cfg of this.configs) {
       if (!cfg.enabled) continue;
+      if (this.ecology.getState(cfg.url) === 'quarantined') continue;
       const conn = this.connections.get(cfg.url);
       if (!conn) continue;
 

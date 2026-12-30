@@ -1,6 +1,6 @@
 {
   "name": "rep-stream",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,7 +17,6 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
-    "better-sqlite3": "^13.2.0",
     "cytoscape": "^3.30.2",
     "hono": "^5.0.0",
     "lucide-react": "^0.468.0",
@@ -28,7 +27,6 @@
     "ws": "^8.18.3"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^9.6.0",
     "@types/cytoscape": "^3.21.9",
     "@types/node": "^26.6.11",
     "@types/qrcode": "^1.5.6",

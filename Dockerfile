@@ -1,7 +1,6 @@
-# Stage 1: Build frontend (Vite PWA) and server bundle (esbuild)
+# Stage 1: Build frontend (Vite) and pure-JS server bundle (esbuild) — zero native compilers needed!
 FROM node:22-alpine AS builder
 
-RUN apk add --no-cache python3 make g++
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -19,31 +18,20 @@ ENV VITE_BASE_PATH=${VITE_BASE_PATH}
 
 RUN npm run build && npm run build:server
 
-# Stage 2: Production-only node_modules (including native better-sqlite3)
-FROM node:22-alpine AS prod-deps
-
-RUN apk add --no-cache python3 make g++
-WORKDIR /app
-
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
-
-# Stage 3: Minimal unprivileged runtime image (no compilers)
+# Stage 2: Minimal unprivileged runtime image (zero C++ deps, zero disk volume)
 FROM node:22-alpine
 
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000 \
-    HOST=0.0.0.0 \
-    DATA_DIR=/data
+    HOST=0.0.0.0
 
-COPY --from=prod-deps /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./package.json
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
 COPY --from=builder /app/config ./config
-
-RUN mkdir -p /data && chown -R node:node /app /data
 
 USER node
 

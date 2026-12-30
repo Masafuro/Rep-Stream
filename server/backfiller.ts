@@ -2,15 +2,13 @@ import { extractReferences, isHex64 } from '../src/core/references';
 import { computeCleanLength, detectLanguage } from '../src/core/sanitize';
 import type {
   RawNostrEvent,
-  StoredEdge,
   StoredEvent,
-  StoredHashtag,
   StoredProfile,
 } from '../src/core/types';
-import type { EventRepository } from './db/repository';
 import { MAX_EVENT_CONTENT_CHARS, MAX_EVENT_HASHTAGS, type ServerIngestor } from './ingestor';
 import type { RelayConnection } from './relay/relayConnection';
 import type { ServerScorer } from './scorer';
+import type { MemoryStore } from './store/memoryStore';
 
 const MAX_BATCH_SIZE = 50;
 const PROFILE_TTL_SEC = 24 * 3600;
@@ -34,32 +32,27 @@ function safeHttpUrl(val: unknown, maxLen = 512): string | undefined {
 }
 
 export class ServerBackfiller {
-  private readonly repo: EventRepository;
+  private readonly store: MemoryStore;
   private readonly ingestor: ServerIngestor;
   private readonly scorer: ServerScorer;
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private runningCycle = false;
-  private backfillSeq = 0;
 
   constructor(options: {
-    repo: EventRepository;
+    store: MemoryStore;
     ingestor: ServerIngestor;
     scorer: ServerScorer;
   }) {
-    this.repo = options.repo;
+    this.store = options.store;
     this.ingestor = options.ingestor;
     this.scorer = options.scorer;
   }
 
-  getBackfillSeq(): number {
-    return this.backfillSeq;
-  }
-
   hasHealthyRelays(): boolean {
-    const enabledCount = this.ingestor.getRelayPool().getEnabledCount();
-    if (enabledCount === 0) return true; // test / offline mode
+    const activeCount = this.ingestor.getRelayPool().getActiveRelayCount();
+    if (activeCount === 0) return true; // offline/test mode
     return this.ingestor.getOpenConnections().length > 0;
   }
 
@@ -95,7 +88,7 @@ export class ServerBackfiller {
         this.backfillProfiles(candidates.pubkeys.slice(0, MAX_BATCH_SIZE)),
       ]);
       if (foundEvents > 0) {
-        void this.scorer.scheduleCompute('short', true);
+        this.scorer.recompute('short');
       } else if (foundProfiles > 0) {
         this.scorer.refreshProfiles();
       }
@@ -114,8 +107,8 @@ export class ServerBackfiller {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const targetIds = bypassMissingCache
-      ? validIds.filter((id) => this.repo.getEventAuthor(id) === null)
-      : this.repo.filterUncachedMissingIds(validIds, nowSec, MISSING_TTL_SEC);
+      ? validIds.filter((id) => !this.store.hasHotEvent(id))
+      : this.store.filterUncachedMissingIds(validIds, nowSec, MISSING_TTL_SEC);
 
     if (targetIds.length === 0) return 0;
 
@@ -146,32 +139,26 @@ export class ServerBackfiller {
 
     const notFoundIds = targetIds.filter((id) => !foundById.has(id));
     if (notFoundIds.length > 0) {
-      this.repo.markMissingChecked(notFoundIds, nowSec);
+      this.store.markMissingChecked(notFoundIds, nowSec);
     }
 
     if (foundById.size === 0) return 0;
 
-    const eventsToStore: StoredEvent[] = [];
-    const edgesToStore: StoredEdge[] = [];
-    const hashtagsToStore: StoredHashtag[] = [];
     const authorMap = new Map<string, string>();
     for (const [id, entry] of foundById) {
       authorMap.set(id, entry.raw.pubkey);
     }
 
+    let storedCount = 0;
     for (const { raw, relays } of foundById.values()) {
       const extracted = extractReferences(raw, authorMap);
       for (const edge of extracted.edges) {
         if (!edge.dst_pubkey) {
-          const fromDb = this.repo.getEventAuthor(edge.dst_event_id);
-          if (fromDb) edge.dst_pubkey = fromDb;
+          const fromStore = this.store.getEventAuthor(edge.dst_event_id);
+          if (fromStore) edge.dst_pubkey = fromStore;
         }
-        edgesToStore.push(edge);
       }
-      for (const tag of extracted.hashtags.slice(0, MAX_EVENT_HASHTAGS)) {
-        hashtagsToStore.push(tag);
-      }
-      eventsToStore.push({
+      const storedEvent: StoredEvent = {
         id: raw.id,
         pubkey: raw.pubkey,
         created_at: raw.created_at,
@@ -184,14 +171,16 @@ export class ServerBackfiller {
         relays: Array.from(relays),
         is_backfill: 1,
         ingested_at: nowSec,
-      });
+      };
+      const res = this.store.upsertEventWithEdges(
+        storedEvent,
+        extracted.edges,
+        extracted.hashtags.slice(0, MAX_EVENT_HASHTAGS),
+      );
+      if (res.isNewEvent) storedCount += 1;
     }
 
-    const res = this.repo.upsertNormalizedBatch(eventsToStore, edgesToStore, hashtagsToStore, []);
-    if (res.newEvents > 0 || res.newEdges > 0 || res.patchedEdgeTargets > 0) {
-      this.backfillSeq += 1;
-    }
-    return res.newEvents;
+    return storedCount;
   }
 
   async backfillProfiles(pubkeys: string[]): Promise<number> {
@@ -201,7 +190,7 @@ export class ServerBackfiller {
     if (validPubkeys.length === 0) return 0;
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const needed = this.repo.getStaleOrMissingProfilePubkeys(validPubkeys, nowSec, PROFILE_TTL_SEC);
+    const needed = this.store.getStaleOrMissingProfilePubkeys(validPubkeys, nowSec, PROFILE_TTL_SEC);
     if (needed.length === 0) return 0;
 
     const clients = this.getHealthyClients();
@@ -242,7 +231,7 @@ export class ServerBackfiller {
     }
 
     if (profiles.length === 0) return 0;
-    return this.repo.upsertProfiles(profiles);
+    return this.store.upsertProfiles(profiles);
   }
 
   private getHealthyClients(): RelayConnection[] {
